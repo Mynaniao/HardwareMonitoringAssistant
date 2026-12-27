@@ -1,13 +1,17 @@
-﻿using System;
+using System;
+using System.Collections.Generic;
 using System.Diagnostics;
 using System.Drawing;
 using System.Drawing.Drawing2D;
+using System.Globalization;
 using System.IO;
+using System.IO.Compression;
 using System.IO.MemoryMappedFiles;
+using System.Net;
 using System.Runtime.InteropServices;
 using System.Text;
-using System.IO.Compression;
-using System.Net;
+using System.Threading;
+using System.Threading.Tasks;
 using System.Windows.Forms;
 
 public class HardwareMonitor : Form
@@ -22,10 +26,14 @@ public class HardwareMonitor : Form
     static extern short GetAsyncKeyState(int vKey);
     [DllImport("Gdi32.dll", EntryPoint = "CreateRoundRectRgn")]
     static extern IntPtr CreateRoundRectRgn(int nLeftRect, int nTopRect, int nRightRect, int nBottomRect, int nWidthEllipse, int nHeightEllipse);
+    [DllImport("Gdi32.dll")]
+    static extern bool DeleteObject(IntPtr hObject);
     [DllImport("user32.dll")]
     static extern IntPtr GetForegroundWindow();
     [DllImport("user32.dll")]
     static extern uint GetWindowThreadProcessId(IntPtr hWnd, out uint lpdProcessId);
+    [DllImport("user32.dll")]
+    static extern bool DestroyIcon(IntPtr hIcon);
 
     static readonly IntPtr HWND_TOPMOST = new IntPtr(-1);
     const uint SWP_NOMOVE = 0x0002;
@@ -37,7 +45,32 @@ public class HardwareMonitor : Form
     const int REFRESH_INTERVAL = 2000;
     const int CORNER_RADIUS = 16;
     const int RIGHT_SNAP_OFFSET = 1;
+    const double GB = 1024.0 * 1024.0 * 1024.0;
+    const string AUTOSTART_TASK_NAME = "HardwareMonitorOverlay";
 
+    // ---- HWiNFO 数据源看门狗 ----
+    int hwFailStreak = 0;                       // 连续读不到读数的次数
+    long hwLastPollTime = 0;                    // 上次读取到的 HWiNFO poll_time
+    int hwStaleStreak = 0;                      // poll_time 停滞次数（应对免费版 12h 共享内存超时或假死）
+    static DateTime hwLastRestart = DateTime.MinValue; // 上次自动重启时间（限频）
+    bool hwHealthy = false;                     // 当前数据源是否正常
+    const int HW_FAIL_LIMIT = 3;                // 连续 3 次（约 6 秒）读不到即认为异常
+    const int HW_STALE_LIMIT = 30;              // poll_time 连续 30 次（约 60 秒）不动视为冻结/过期
+    const int HW_RESTART_COOLDOWN_MIN = 3;      // 自动重启至少间隔 3 分钟
+    static int hwRestarting = 0;                // 防重入锁（启动与看门狗不并发重拉）
+    static bool hwLaunchedByUs = false;         // 是否由本程序拉起 HWiNFO（退出时只清理自己拉起的）
+    static int hwLaunchedPid = 0;               // 本程序拉起的 HWiNFO PID
+
+    // ---- 采样状态 ----
+    int isSampling = 0;
+    int nvidiaSmiState = 0;                     // 0=未检测 1=可用 -1=不存在
+    double cachedVramTotalGb = -1;              // 注册表显存总量缓存
+    PerformanceCounter cpuPdh;
+    PerformanceCounter diskReadPc;
+    PerformanceCounter diskWritePc;
+
+    // ---- UI 控件 ----
+    Font uiFont;
     Label lblCpuName, lblCpuPct, lblCpuTemp;
     Label lblRamName, lblRamPct, lblRamGb;
     Label lblGpuName, lblGpuPct, lblGpuTemp, lblGpuGb;
@@ -46,53 +79,83 @@ public class HardwareMonitor : Form
     Label lblFpsName, lblFpsValue;
     System.Windows.Forms.Timer timer;
     System.Windows.Forms.Timer rightClickTimer;
+    NotifyIcon trayIcon;
+    Icon trayIconObj;
+    MenuItem ctxLockItem;
+    MenuItem trayLockItem;
+    MenuItem trayVisibleItem;
+    MenuItem trayAutoStartItem;
 
-    // PresentMon
+    // ---- PresentMon ----
     Process presentMonProc;
-    System.Threading.Thread pmThread;
-    System.Collections.Generic.Dictionary<int, float> fpsByPid = new System.Collections.Generic.Dictionary<int, float>();
-    System.Collections.Generic.Dictionary<int, string> nameByPid = new System.Collections.Generic.Dictionary<int, string>();
+    Thread pmThread;
+    readonly object fpsLock = new object();
+    Dictionary<int, float> fpsByPid = new Dictionary<int, float>();
+    Dictionary<int, int> fpsTickByPid = new Dictionary<int, int>();
     int colApp = -1, colPid = -1, colMsBetween = -1;
     bool pmReady = false;
+    const int FPS_EXPIRE_MS = 3000;
+
     bool locked = false;
     bool dragging = false;
     Point dragOffset;
 
-    const int COL1_X = 12;
-    const int COL2_X = 55;
+    const int COL1_X = 10;
+    const int COL2_X = 56;
     const int COL3_X = 100;
     const int COL4_X = 155;
+
+    class SampleSnapshot
+    {
+        public bool HwHealthy;
+        public string CpuPct;
+        public string CpuTemp;
+        public string RamPct;
+        public string RamGb;
+        public string GpuPct;
+        public string GpuTemp;
+        public string GpuGb;
+        public string DiskPct;
+        public string DiskTemp;
+        public string DiskGb;
+        public string IoText;
+        public string FpsText;
+    }
 
     public HardwareMonitor()
     {
         this.FormBorderStyle = FormBorderStyle.None;
         this.StartPosition = FormStartPosition.Manual;
-        this.Location = new Point(Screen.PrimaryScreen.WorkingArea.Right - 260 + RIGHT_SNAP_OFFSET, 100);
         this.Size = new Size(250, 162);
+        this.Location = LoadSavedLocation();
         this.Opacity = 0.82;
         this.TopMost = true;
         this.ShowInTaskbar = false;
         this.DoubleBuffered = true;
 
-        Region = Region.FromHrgn(CreateRoundRectRgn(0, 0, Width, Height, CORNER_RADIUS, CORNER_RADIUS));
+        IntPtr hrgn = CreateRoundRectRgn(0, 0, Width, Height, CORNER_RADIUS, CORNER_RADIUS);
+        try { Region = Region.FromHrgn(hrgn); }
+        finally { if (hrgn != IntPtr.Zero) DeleteObject(hrgn); }
 
-        lblCpuName = MakeLabel(COL1_X, 12, 40); lblCpuName.Text = "CPU";
+        uiFont = new Font("Consolas", 10f, FontStyle.Bold);
+
+        lblCpuName = MakeLabel(COL1_X, 12, 46); lblCpuName.Text = "CPU";
         lblCpuPct = MakeLabel(COL2_X, 12, 42);
         lblCpuTemp = MakeLabel(COL3_X, 12, 50);
-        lblRamName = MakeLabel(COL1_X, 36, 40); lblRamName.Text = "RAM";
+        lblRamName = MakeLabel(COL1_X, 36, 44); lblRamName.Text = "RAM";
         lblRamPct = MakeLabel(COL2_X, 36, 42);
-        lblRamGb = MakeLabel(COL4_X, 36, 90);
-        lblGpuName = MakeLabel(COL1_X, 60, 40); lblGpuName.Text = "GPU";
+        lblRamGb = MakeLabel(COL4_X, 36, 92);
+        lblGpuName = MakeLabel(COL1_X, 60, 44); lblGpuName.Text = "GPU";
         lblGpuPct = MakeLabel(COL2_X, 60, 42);
         lblGpuTemp = MakeLabel(COL3_X, 60, 50);
-        lblGpuGb = MakeLabel(COL4_X, 60, 90);
-        lblDiskName = MakeLabel(COL1_X, 84, 40); lblDiskName.Text = "DISK";
+        lblGpuGb = MakeLabel(COL4_X, 60, 92);
+        lblDiskName = MakeLabel(COL1_X, 84, 44); lblDiskName.Text = "DISK";
         lblDiskPct = MakeLabel(COL2_X, 84, 42);
         lblDiskTemp = MakeLabel(COL3_X, 84, 50);
-        lblDiskGb = MakeLabel(COL4_X, 84, 90);
-        lblIO = MakeLabel(COL2_X - 14, 108, 195);
-        lblFpsName = MakeLabel(COL1_X, 132, 40); lblFpsName.Text = "FPS";
-        lblFpsValue = MakeLabel(COL2_X, 132, 80);
+        lblDiskGb = MakeLabel(COL4_X, 84, 92);
+        lblIO = MakeLabel(COL2_X - 14, 108, 196);
+        lblFpsName = MakeLabel(COL1_X, 132, 44); lblFpsName.Text = "FPS";
+        lblFpsValue = MakeLabel(COL2_X, 132, 90);
 
         this.Controls.Add(lblCpuName); this.Controls.Add(lblCpuPct); this.Controls.Add(lblCpuTemp);
         this.Controls.Add(lblRamName); this.Controls.Add(lblRamPct); this.Controls.Add(lblRamGb);
@@ -102,14 +165,7 @@ public class HardwareMonitor : Form
         this.Controls.Add(lblFpsName);
         this.Controls.Add(lblFpsValue);
 
-        var menu = new ContextMenu();
-        var lockItem = new MenuItem("锁定");
-        lockItem.Click += (s, e) => { locked = !locked; lockItem.Text = locked ? "解锁" : "锁定"; UpdateClickThrough(); };
-        var exitItem = new MenuItem("退出");
-        exitItem.Click += (s, e) => { this.Close(); };
-        menu.MenuItems.Add(lockItem);
-        menu.MenuItems.Add(exitItem);
-        this.ContextMenu = menu;
+        InitMenusAndTray();
 
         BindDrag(this);
         foreach (Control c in this.Controls) BindDrag(c);
@@ -118,33 +174,206 @@ public class HardwareMonitor : Form
         rightClickTimer.Interval = 150;
         rightClickTimer.Tick += (s, e) =>
         {
-            if (locked && (GetAsyncKeyState(0x02) & 0x8000) != 0)
+            if (locked && this.Visible && (GetAsyncKeyState(0x02) & 0x8000) != 0)
             {
                 var p = Cursor.Position;
                 if (p.X >= this.Location.X && p.X <= this.Location.X + this.Width &&
                     p.Y >= this.Location.Y && p.Y <= this.Location.Y + this.Height)
                 {
-                    locked = false;
-                    UpdateClickThrough();
-                    foreach (MenuItem mi in this.ContextMenu.MenuItems)
-                        if (mi.Text == "解锁") mi.Text = "锁定";
+                    SetLocked(false);
                     this.ContextMenu.Show(this, this.PointToClient(p));
                 }
             }
         };
         rightClickTimer.Start();
 
+        InitPerformanceCounters();
+        StartPresentMon();
+
+        // 若 HWiNFO 尚未就绪，后台异步拉起，避免阻塞主窗体出现
+        Task.Run(new Action(() =>
+        {
+            try { EnsureHwInfo(false); } catch { }
+        }));
+
         timer = new System.Windows.Forms.Timer();
         timer.Interval = REFRESH_INTERVAL;
-        timer.Tick += (s, e) => UpdateStats();
+        timer.Tick += (s, e) => TriggerSample();
         timer.Start();
-
-        StartPresentMon();
 
         this.BringToFront();
         SetWindowPos(this.Handle, HWND_TOPMOST, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE);
         UpdateClickThrough();
-        UpdateStats();
+        TriggerSample();
+    }
+
+    void InitMenusAndTray()
+    {
+        var menu = new ContextMenu();
+        ctxLockItem = new MenuItem("锁定");
+        ctxLockItem.Click += (s, e) => SetLocked(!locked);
+        var ctxRestartHw = new MenuItem("重启 HWiNFO");
+        ctxRestartHw.Click += (s, e) => TriggerManualHwRestart();
+        var ctxExit = new MenuItem("退出");
+        ctxExit.Click += (s, e) => this.Close();
+        menu.MenuItems.Add(ctxLockItem);
+        menu.MenuItems.Add(ctxRestartHw);
+        menu.MenuItems.Add("-");
+        menu.MenuItems.Add(ctxExit);
+        this.ContextMenu = menu;
+
+        try
+        {
+            var trayMenu = new ContextMenu();
+            trayVisibleItem = new MenuItem("隐藏浮窗");
+            trayVisibleItem.Click += (s, e) => ToggleVisibility();
+            trayLockItem = new MenuItem("锁定（鼠标穿透）");
+            trayLockItem.Click += (s, e) => SetLocked(!locked);
+            var trayRestartHw = new MenuItem("重启 HWiNFO 数据源");
+            trayRestartHw.Click += (s, e) => TriggerManualHwRestart();
+            trayAutoStartItem = new MenuItem("开机自启（免 UAC）");
+            trayAutoStartItem.Checked = IsAutoStartEnabled();
+            trayAutoStartItem.Click += (s, e) => ToggleAutoStart();
+            var trayResetPos = new MenuItem("重置窗口位置");
+            trayResetPos.Click += (s, e) =>
+            {
+                this.Location = DefaultLocation();
+                SaveLocation();
+                if (!this.Visible) ToggleVisibility();
+                SetWindowPos(this.Handle, HWND_TOPMOST, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE);
+            };
+            var trayExit = new MenuItem("退出");
+            trayExit.Click += (s, e) => this.Close();
+
+            trayMenu.MenuItems.Add(trayVisibleItem);
+            trayMenu.MenuItems.Add(trayLockItem);
+            trayMenu.MenuItems.Add(trayResetPos);
+            trayMenu.MenuItems.Add("-");
+            trayMenu.MenuItems.Add(trayRestartHw);
+            trayMenu.MenuItems.Add(trayAutoStartItem);
+            trayMenu.MenuItems.Add("-");
+            trayMenu.MenuItems.Add(trayExit);
+
+            trayIconObj = CreateTrayIcon();
+            trayIcon = new NotifyIcon();
+            trayIcon.Icon = trayIconObj;
+            trayIcon.Text = "硬件监控浮窗";
+            trayIcon.ContextMenu = trayMenu;
+            trayIcon.Visible = true;
+            trayIcon.DoubleClick += (s, e) => ToggleVisibility();
+        }
+        catch { }
+    }
+
+    static Icon CreateTrayIcon()
+    {
+        using (var bmp = new Bitmap(16, 16))
+        using (var g = Graphics.FromImage(bmp))
+        {
+            g.SmoothingMode = SmoothingMode.AntiAlias;
+            g.Clear(Color.FromArgb(22, 24, 34));
+            using (var border = new Pen(Color.FromArgb(0, 200, 80), 1.5f))
+                g.DrawRectangle(border, 1, 1, 13, 13);
+            using (var bar = new SolidBrush(Color.FromArgb(0, 200, 80)))
+            {
+                g.FillRectangle(bar, 3, 9, 2, 4);
+                g.FillRectangle(bar, 7, 5, 2, 8);
+                g.FillRectangle(bar, 11, 7, 2, 6);
+            }
+            IntPtr hIcon = bmp.GetHicon();
+            try { return (Icon)Icon.FromHandle(hIcon).Clone(); }
+            finally { DestroyIcon(hIcon); }
+        }
+    }
+
+    void SetLocked(bool value)
+    {
+        locked = value;
+        if (ctxLockItem != null) ctxLockItem.Text = locked ? "解锁" : "锁定";
+        if (trayLockItem != null) trayLockItem.Text = locked ? "解锁（恢复拖拽）" : "锁定（鼠标穿透）";
+        UpdateClickThrough();
+    }
+
+    void ToggleVisibility()
+    {
+        if (this.Visible)
+        {
+            this.Hide();
+            if (trayVisibleItem != null) trayVisibleItem.Text = "显示浮窗";
+        }
+        else
+        {
+            this.Show();
+            SetWindowPos(this.Handle, HWND_TOPMOST, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE);
+            if (trayVisibleItem != null) trayVisibleItem.Text = "隐藏浮窗";
+        }
+    }
+
+    void TriggerManualHwRestart()
+    {
+        hwLastRestart = DateTime.Now;
+        hwFailStreak = 0;
+        hwStaleStreak = 0;
+        Task.Run(new Action(() =>
+        {
+            try { EnsureHwInfo(true); } catch { }
+        }));
+    }
+
+    static bool IsAutoStartEnabled()
+    {
+        try
+        {
+            using (var p = new Process())
+            {
+                p.StartInfo.FileName = "schtasks.exe";
+                p.StartInfo.Arguments = "/Query /TN \"" + AUTOSTART_TASK_NAME + "\"";
+                p.StartInfo.UseShellExecute = false;
+                p.StartInfo.CreateNoWindow = true;
+                p.StartInfo.RedirectStandardOutput = true;
+                p.StartInfo.RedirectStandardError = true;
+                p.Start();
+                p.WaitForExit(3000);
+                return p.ExitCode == 0;
+            }
+        }
+        catch { return false; }
+    }
+
+    void ToggleAutoStart()
+    {
+        bool enable = !IsAutoStartEnabled();
+        try
+        {
+            string exePath = Application.ExecutablePath;
+            string args = enable
+                ? "/Create /TN \"" + AUTOSTART_TASK_NAME + "\" /TR \"\\\"" + exePath + "\\\"\" /SC ONLOGON /RL HIGHEST /F"
+                : "/Delete /TN \"" + AUTOSTART_TASK_NAME + "\" /F";
+            using (var p = new Process())
+            {
+                p.StartInfo.FileName = "schtasks.exe";
+                p.StartInfo.Arguments = args;
+                p.StartInfo.UseShellExecute = false;
+                p.StartInfo.CreateNoWindow = true;
+                p.StartInfo.RedirectStandardOutput = true;
+                p.StartInfo.RedirectStandardError = true;
+                p.Start();
+                p.WaitForExit(5000);
+                if (p.ExitCode == 0)
+                {
+                    if (trayAutoStartItem != null) trayAutoStartItem.Checked = enable;
+                }
+                else
+                {
+                    string err = p.StandardError.ReadToEnd().Trim();
+                    MessageBox.Show("设置开机自启失败：" + err, "硬件监控", MessageBoxButtons.OK, MessageBoxIcon.Warning);
+                }
+            }
+        }
+        catch (Exception ex)
+        {
+            MessageBox.Show("设置开机自启失败：" + ex.Message, "硬件监控", MessageBoxButtons.OK, MessageBoxIcon.Warning);
+        }
     }
 
     void BindDrag(Control ctl)
@@ -164,7 +393,12 @@ public class HardwareMonitor : Form
         };
         ctl.MouseUp += (s, e) =>
         {
-            if (dragging) { dragging = false; SnapToEdge(); }
+            if (dragging)
+            {
+                dragging = false;
+                SnapToEdge();
+                SaveLocation();
+            }
         };
     }
 
@@ -173,17 +407,105 @@ public class HardwareMonitor : Form
         var lbl = new Label();
         lbl.Location = new Point(x, y);
         lbl.Size = new Size(w, 22);
-        lbl.Font = new Font("Consolas", 10f, FontStyle.Bold);
+        lbl.Font = uiFont;
         lbl.ForeColor = Color.FromArgb(0, 200, 80);
         lbl.BackColor = Color.Transparent;
         return lbl;
     }
 
+    static string SettingsFilePath()
+    {
+        return Path.Combine(Path.GetDirectoryName(Application.ExecutablePath), "monitor_settings.ini");
+    }
+
+    Point DefaultLocation()
+    {
+        return new Point(Screen.PrimaryScreen.WorkingArea.Right - 260 + RIGHT_SNAP_OFFSET, 100);
+    }
+
+    Point LoadSavedLocation()
+    {
+        Point def = DefaultLocation();
+        try
+        {
+            string path = SettingsFilePath();
+            if (!File.Exists(path)) return def;
+            int x = def.X, y = def.Y;
+            bool gotX = false, gotY = false;
+            foreach (string raw in File.ReadAllLines(path))
+            {
+                int idx = raw.IndexOf('=');
+                if (idx <= 0) continue;
+                string k = raw.Substring(0, idx).Trim();
+                string v = raw.Substring(idx + 1).Trim();
+                int iv;
+                if (k.Equals("X", StringComparison.OrdinalIgnoreCase) && int.TryParse(v, out iv)) { x = iv; gotX = true; }
+                else if (k.Equals("Y", StringComparison.OrdinalIgnoreCase) && int.TryParse(v, out iv)) { y = iv; gotY = true; }
+            }
+            if (!gotX || !gotY) return def;
+            Rectangle rect = new Rectangle(x, y, this.Width, this.Height);
+            foreach (Screen scr in Screen.AllScreens)
+            {
+                if (scr.WorkingArea.IntersectsWith(rect)) return new Point(x, y);
+            }
+        }
+        catch { }
+        return def;
+    }
+
+    void SaveLocation()
+    {
+        try
+        {
+            string content = "X=" + this.Location.X + Environment.NewLine + "Y=" + this.Location.Y + Environment.NewLine;
+            File.WriteAllText(SettingsFilePath(), content, Encoding.ASCII);
+        }
+        catch { }
+    }
+
     protected override void OnFormClosing(FormClosingEventArgs e)
     {
-        try { if (presentMonProc != null && !presentMonProc.HasExited) presentMonProc.Kill(); }
+        try { if (timer != null) { timer.Stop(); timer.Dispose(); } } catch { }
+        try { if (rightClickTimer != null) { rightClickTimer.Stop(); rightClickTimer.Dispose(); } } catch { }
+        try { if (trayIcon != null) { trayIcon.Visible = false; trayIcon.Dispose(); } } catch { }
+        try { if (trayIconObj != null) trayIconObj.Dispose(); } catch { }
+        try { if (uiFont != null) uiFont.Dispose(); } catch { }
+        try { if (cpuPdh != null) cpuPdh.Dispose(); } catch { }
+        try { if (diskReadPc != null) diskReadPc.Dispose(); } catch { }
+        try { if (diskWritePc != null) diskWritePc.Dispose(); } catch { }
+        try
+        {
+            if (presentMonProc != null)
+            {
+                if (!presentMonProc.HasExited) presentMonProc.Kill();
+                presentMonProc.Dispose();
+            }
+        }
         catch { }
+
+        // 只清理本程序自己拉起的 HWiNFO（用户自己开着的不动）
+        CleanupSelfLaunchedHwInfo();
         base.OnFormClosing(e);
+    }
+
+    static void CleanupSelfLaunchedHwInfo()
+    {
+        if (!hwLaunchedByUs) return;
+        try
+        {
+            if (hwLaunchedPid > 0)
+            {
+                using (var p = Process.GetProcessById(hwLaunchedPid))
+                {
+                    if (!p.HasExited && p.ProcessName.IndexOf("HWiNFO", StringComparison.OrdinalIgnoreCase) >= 0)
+                    {
+                        if (!p.CloseMainWindow() || !p.WaitForExit(1500))
+                            p.Kill();
+                    }
+                }
+            }
+        }
+        catch { }
     }
 
     void UpdateClickThrough()
@@ -196,7 +518,8 @@ public class HardwareMonitor : Form
 
     void SnapToEdge()
     {
-        var area = Screen.PrimaryScreen.WorkingArea;
+        // 多显示器友好：吸附到窗口当前所在的屏幕，而不是强制拉回主屏
+        var area = Screen.FromControl(this).WorkingArea;
         int x = this.Location.X;
         int y = this.Location.Y;
 
@@ -209,110 +532,282 @@ public class HardwareMonitor : Form
         this.Location = new Point(x, y);
     }
 
-    // CPU 占用兜底：Windows 性能计数器（任何厂牌都能用）
-    PerformanceCounter cpuPdh;
+    void InitPerformanceCounters()
+    {
+        Task.Run(new Action(() =>
+        {
+            try
+            {
+                var c = new PerformanceCounter("Processor", "% Processor Time", "_Total");
+                c.NextValue();
+                cpuPdh = c;
+            }
+            catch { }
+            try
+            {
+                var r = new PerformanceCounter("PhysicalDisk", "Disk Read Bytes/sec", "_Total");
+                var w = new PerformanceCounter("PhysicalDisk", "Disk Write Bytes/sec", "_Total");
+                r.NextValue();
+                w.NextValue();
+                diskReadPc = r;
+                diskWritePc = w;
+            }
+            catch { }
+        }));
+    }
+
     double CpuUsageFromPdh()
     {
         try
         {
-            if (cpuPdh == null) cpuPdh = new PerformanceCounter("Processor", "% Processor Time", "_Total");
-            cpuPdh.NextValue();
-            System.Threading.Thread.Sleep(60);
-            return cpuPdh.NextValue();
+            var c = cpuPdh;
+            if (c == null) return double.NaN;
+            return c.NextValue();
         }
         catch { return double.NaN; }
     }
 
-    void UpdateStats()
+    void TriggerSample()
     {
+        if (Interlocked.CompareExchange(ref isSampling, 1, 0) != 0) return;
+        Task.Run(new Action(() =>
+        {
+            try
+            {
+                SampleSnapshot snap = CollectSample();
+                if (!this.IsDisposed && this.IsHandleCreated)
+                {
+                    this.BeginInvoke(new Action(() => ApplySnapshot(snap)));
+                }
+            }
+            catch { }
+            finally
+            {
+                Interlocked.Exchange(ref isSampling, 0);
+            }
+        }));
+    }
+
+    SampleSnapshot CollectSample()
+    {
+        var snap = new SampleSnapshot();
+
+        HwInfoData hw = HwInfoData.Read();
+        var rd = hw.Readings();
+
+        // ---- 看门狗：数据源消失或 poll_time 长时间停滞时自愈（限频 + 防并发）----
+        bool needRestart = false;
+        string restartReason = null;
+        if (rd.Count == 0)
+        {
+            hwFailStreak++;
+            hwStaleStreak = 0;
+            hwHealthy = false;
+            if (hwFailStreak >= HW_FAIL_LIMIT)
+            {
+                needRestart = true;
+                restartReason = "watchdog: 连续 " + HW_FAIL_LIMIT + " 次读不到读数，重启 HWiNFO @ " + DateTime.Now.ToString("HH:mm:ss");
+            }
+        }
+        else
+        {
+            hwFailStreak = 0;
+            if (hw.PollTime > 0 && hw.PollTime == hwLastPollTime)
+            {
+                hwStaleStreak++;
+                if (hwStaleStreak >= HW_STALE_LIMIT)
+                {
+                    hwHealthy = false;
+                    needRestart = true;
+                    restartReason = "watchdog: HWiNFO poll_time 连续 " + HW_STALE_LIMIT + " 次未更新（可能触发 12h 共享内存限期），重启 HWiNFO @ " + DateTime.Now.ToString("HH:mm:ss");
+                }
+                else
+                {
+                    hwHealthy = true;
+                }
+            }
+            else
+            {
+                hwLastPollTime = hw.PollTime;
+                hwStaleStreak = 0;
+                hwHealthy = true;
+            }
+        }
+
+        if (needRestart
+            && Volatile.Read(ref hwRestarting) == 0
+            && (DateTime.Now - hwLastRestart).TotalMinutes > HW_RESTART_COOLDOWN_MIN)
+        {
+            hwLastRestart = DateTime.Now;
+            hwFailStreak = 0;
+            hwStaleStreak = 0;
+            try
+            {
+                File.AppendAllText(
+                    Path.Combine(Path.GetDirectoryName(Application.ExecutablePath), "hwinfo_launch.log"),
+                    restartReason + Environment.NewLine);
+            }
+            catch { }
+            Task.Run(new Action(() =>
+            {
+                try { EnsureHwInfo(true); } catch { }
+            }));
+        }
+
+        snap.HwHealthy = hwHealthy;
+
+        double cpuUse = HwMatch.CpuUsage(rd);
+        if (double.IsNaN(cpuUse)) cpuUse = CpuUsageFromPdh();
+        double cpuTemp = HwMatch.CpuTemp(rd);
+        snap.CpuPct = HwMatch.Fmt(cpuUse, "F0", "%").PadLeft(4);
+        snap.CpuTemp = HwMatch.Fmt(cpuTemp, "F0", "°C");
+
         try
         {
-            // HWiNFO 数据源
-            HwInfoData hw = HwInfoData.Read();
-
-            // 多平台匹配（Intel / AMD 的标签差异由 HwInfoMatch 统一处理）
-            var rd = hw.Readings();
-            double cpuUse = HwMatch.CpuUsage(rd);
-            if (double.IsNaN(cpuUse)) cpuUse = CpuUsageFromPdh();      // 兜底：性能计数器
-            double cpuTemp = HwMatch.CpuTemp(rd);
-            lblCpuPct.Text = HwMatch.Fmt(cpuUse, "F0", "%").PadLeft(4);
-            lblCpuTemp.Text = HwMatch.Fmt(cpuTemp, "F0", "°C");
-
-            // 内存（系统API，准确）
             var ci = new Microsoft.VisualBasic.Devices.ComputerInfo();
             ulong usedRAM = ci.TotalPhysicalMemory - ci.AvailablePhysicalMemory;
             double usedGB = Math.Round((double)usedRAM / GB, 1);
             double totalGB = Math.Round((double)ci.TotalPhysicalMemory / GB, 1);
-            int ramPct = (int)((double)usedRAM / ci.TotalPhysicalMemory * 100);
-            lblRamPct.Text = string.Format("{0,3}%", ramPct);
-            lblRamGb.Text = string.Format("{0}/{1}GB", usedGB, totalGB);
+            int ramPct = ci.TotalPhysicalMemory > 0 ? (int)((double)usedRAM / ci.TotalPhysicalMemory * 100) : 0;
+            snap.RamPct = string.Format("{0,3}%", ramPct);
+            snap.RamGb = IsNum(usedGB) && IsNum(totalGB) && totalGB > 0
+                ? string.Format(CultureInfo.InvariantCulture, "{0}/{1}GB", usedGB, totalGB)
+                : "--";
+        }
+        catch
+        {
+            snap.RamPct = "  --";
+            snap.RamGb = "--";
+        }
 
-            // GPU（HWiNFO 温度/占用，nvidia-smi 显存GB）
-            double gpuUse = HwMatch.GpuUsage(rd);
-            double gpuTemp = HwMatch.GpuTemp(rd);
-            lblGpuPct.Text = HwMatch.Fmt(gpuUse, "F0", "%").PadLeft(4);
-            lblGpuTemp.Text = HwMatch.Fmt(gpuTemp, "F0", "°C");
-            lblGpuGb.Text = GetGpuMemGb(rd);
+        double gpuUse = HwMatch.GpuUsage(rd);
+        double gpuTemp = HwMatch.GpuTemp(rd);
+        snap.GpuPct = HwMatch.Fmt(gpuUse, "F0", "%").PadLeft(4);
+        snap.GpuTemp = HwMatch.Fmt(gpuTemp, "F0", "°C");
+        snap.GpuGb = GetGpuMemGb(rd);
 
-            // 硬盘
-            double diskAct = HwMatch.DiskActivity(rd);
-            double diskTemp = HwMatch.DiskTemp(rd);
-            lblDiskPct.Text = HwMatch.Fmt(diskAct, "F0", "%").PadLeft(4);
-            lblDiskTemp.Text = HwMatch.Fmt(diskTemp, "F0", "°C");
-            lblDiskGb.Text = GetTotalDiskUsage();
+        double diskAct = HwMatch.DiskActivity(rd);
+        double diskTemp = HwMatch.DiskTemp(rd);
+        snap.DiskPct = HwMatch.Fmt(diskAct, "F0", "%").PadLeft(4);
+        snap.DiskTemp = HwMatch.Fmt(diskTemp, "F0", "°C");
+        snap.DiskGb = GetTotalDiskUsage();
 
-            var io = GetDiskSpeed();
-            lblIO.Text = string.Format("R:{0}  W:{1}", io.r, io.w);
+        var io = GetDiskSpeed();
+        snap.IoText = string.Format("R:{0}  W:{1}", io.r, io.w);
 
-            UpdateFpsDisplay();
+        snap.FpsText = GetFpsText();
+        return snap;
+    }
+
+    void ApplySnapshot(SampleSnapshot snap)
+    {
+        if (this.IsDisposed || snap == null) return;
+        try
+        {
+            lblCpuName.Text = snap.HwHealthy ? "CPU" : "⚠CPU";
+            lblCpuName.ForeColor = snap.HwHealthy
+                ? Color.FromArgb(0, 200, 80)
+                : Color.FromArgb(230, 160, 40);
+
+            lblCpuPct.Text = snap.CpuPct;
+            lblCpuTemp.Text = snap.CpuTemp;
+            lblRamPct.Text = snap.RamPct;
+            lblRamGb.Text = snap.RamGb;
+            lblGpuPct.Text = snap.GpuPct;
+            lblGpuTemp.Text = snap.GpuTemp;
+            lblGpuGb.Text = snap.GpuGb;
+            lblDiskPct.Text = snap.DiskPct;
+            lblDiskTemp.Text = snap.DiskTemp;
+            lblDiskGb.Text = snap.DiskGb;
+            lblIO.Text = snap.IoText;
+            lblFpsValue.Text = snap.FpsText;
         }
         catch { }
     }
 
-    const double GB = 1024.0 * 1024 * 1024;
-
-    /// <summary>显存已用 / 总量（GB）：① nvidia-smi ② HWiNFO 的显存读数 ③ 注册表总量 × 占用率。</summary>
-    string GetGpuMemGb(System.Collections.Generic.List<HwReading> rd)
+    static string FmtNum(double v, string format)
     {
-        try
-        {
-            var p = new Process();
-            p.StartInfo.FileName = "nvidia-smi";
-            p.StartInfo.Arguments = "--query-gpu=memory.used,memory.total --format=csv,noheader,nounits";
-            p.StartInfo.UseShellExecute = false;
-            p.StartInfo.RedirectStandardOutput = true;
-            p.StartInfo.CreateNoWindow = true;
-            p.Start();
-            string output = p.StandardOutput.ReadToEnd().Trim();
-            p.WaitForExit();
-            var parts = output.Split(',');
-            if (parts.Length >= 2)
-            {
-                double used = Math.Round(double.Parse(parts[0].Trim()) / 1024.0, 1);
-                double total = Math.Round(double.Parse(parts[1].Trim()) / 1024.0, 0);
-                return string.Format("{0}/{1}GB", used, total);
-            }
-        }
-        catch { }
+        return HwMatch.Fmt(v, format, "");
+    }
 
-        // ② 非 NVIDIA（或 nvidia-smi 不可用）：总量取注册表，已用取 HWiNFO 的 MB 读数
+    static bool IsNum(double v)
+    {
+        return !double.IsNaN(v) && !double.IsInfinity(v);
+    }
+
+    /// <summary>显存已用 / 总量（GB）：独显休眠直接返回 "--"（绝不调用 nvidia-smi 唤醒独显）。</summary>
+    string GetGpuMemGb(List<HwReading> rd)
+    {
+        // 有独显组但当前独显休眠：直接显示 "--"，避免每 2 秒调用 nvidia-smi 唤醒独显耗电
+        if (HwMatch.HasDgpuGroup(rd) && !HwMatch.HasAwakeDgpu(rd))
+            return "--";
+
+        if (nvidiaSmiState != -1)
+        {
+            try
+            {
+                using (var p = new Process())
+                {
+                    p.StartInfo.FileName = "nvidia-smi";
+                    p.StartInfo.Arguments = "--query-gpu=memory.used,memory.total --format=csv,noheader,nounits";
+                    p.StartInfo.UseShellExecute = false;
+                    p.StartInfo.RedirectStandardOutput = true;
+                    p.StartInfo.CreateNoWindow = true;
+                    p.Start();
+                    nvidiaSmiState = 1;
+                    string output = p.StandardOutput.ReadToEnd().Trim();
+                    if (!p.WaitForExit(1500))
+                    {
+                        try { p.Kill(); } catch { }
+                    }
+                    else
+                    {
+                        // 多卡时取第一行
+                        int nl = output.IndexOf('\n');
+                        if (nl > 0) output = output.Substring(0, nl).Trim();
+                        var parts = output.Split(',');
+                        if (parts.Length >= 2)
+                        {
+                            double usedRaw, totalRaw;
+                            if (double.TryParse(parts[0].Trim(), NumberStyles.Float, CultureInfo.InvariantCulture, out usedRaw)
+                                && double.TryParse(parts[1].Trim(), NumberStyles.Float, CultureInfo.InvariantCulture, out totalRaw)
+                                && IsNum(usedRaw) && IsNum(totalRaw) && totalRaw > 0)
+                            {
+                                double used = Math.Round(usedRaw / 1024.0, 1);
+                                double total = Math.Round(totalRaw / 1024.0, 0);
+                                return string.Format(CultureInfo.InvariantCulture, "{0}/{1}GB", used, total);
+                            }
+                            return "--";
+                        }
+                    }
+                }
+            }
+            catch (System.ComponentModel.Win32Exception)
+            {
+                nvidiaSmiState = -1; // 系统无 nvidia-smi，后续不再重复尝试
+            }
+            catch { }
+        }
+
+        // 非 NVIDIA（或 nvidia-smi 不可用）：总量取注册表（缓存），已用取 HWiNFO 的 MB 或占用率折算
         try
         {
-            double totalGb = VramTotalGb();
+            if (cachedVramTotalGb < 0) cachedVramTotalGb = VramTotalGb();
+            double totalGb = cachedVramTotalGb;
             double usedMb = HwMatch.VramUsedMb(rd);
             if (double.IsNaN(usedMb))
             {
                 double pct = HwMatch.VramUsagePct(rd);
                 if (!double.IsNaN(pct) && totalGb > 0) usedMb = pct / 100.0 * totalGb * 1024.0;
             }
-            if (totalGb > 0 && !double.IsNaN(usedMb))
-                return (usedMb / 1024.0).ToString("0.#") + "/" + totalGb.ToString("0.#") + "GB";
+            if (IsNum(totalGb) && totalGb > 0 && IsNum(usedMb))
+                return FmtNum(usedMb / 1024.0, "0.#") + "/" + FmtNum(totalGb, "0.#") + "GB";
+            return "--";
         }
         catch { }
-        return "";
+        return "--";
     }
 
-    /// <summary>显存总量（GB）：从显示适配器的注册表项读 qwMemorySize，取最大的那个（即独显）。</summary>
     static double VramTotalGb()
     {
         try
@@ -339,7 +834,7 @@ public class HardwareMonitor : Form
                     }
                 }
             }
-            return best > 0 ? best / (1024.0 * 1024 * 1024) : 0;
+            return best > 0 ? best / GB : 0;
         }
         catch { return 0; }
     }
@@ -357,50 +852,48 @@ public class HardwareMonitor : Form
                     used += drive.TotalSize - drive.AvailableFreeSpace;
                 }
             }
-            return string.Format("{0}/{1}GB",
+            if (total <= 0) return "--";
+            return string.Format(CultureInfo.InvariantCulture, "{0}/{1}GB",
                 Math.Round((double)used / GB, 0), Math.Round((double)total / GB, 0));
         }
-        catch { return ""; }
+        catch { return "--"; }
     }
 
     struct RW { public string r; public string w; }
     RW GetDiskSpeed()
     {
-        var res = new RW();
+        var res = new RW { r = "--", w = "--" };
         try
         {
-            using (var readPc = new PerformanceCounter("PhysicalDisk", "Disk Read Bytes/sec", "_Total"))
-            using (var writePc = new PerformanceCounter("PhysicalDisk", "Disk Write Bytes/sec", "_Total"))
+            var r = diskReadPc;
+            var w = diskWritePc;
+            if (r != null && w != null)
             {
-                readPc.NextValue(); writePc.NextValue();
-                System.Threading.Thread.Sleep(100);
-                res.r = FormatSpeed(readPc.NextValue());
-                res.w = FormatSpeed(writePc.NextValue());
+                res.r = FormatSpeed(r.NextValue());
+                res.w = FormatSpeed(w.NextValue());
             }
         }
-        catch { res.r = "0"; res.w = "0"; }
+        catch { res.r = "--"; res.w = "--"; }
         return res;
     }
 
     string FormatSpeed(double bytesPerSec)
     {
-        if (bytesPerSec >= GB) return (bytesPerSec / GB).ToString("F2") + "GB/s";
-        if (bytesPerSec >= 1024 * 1024) return (bytesPerSec / (1024 * 1024)).ToString("F1") + "MB/s";
-        return (bytesPerSec / 1024).ToString("F0") + "KB/s";
+        if (!IsNum(bytesPerSec) || bytesPerSec < 0) return "--";
+        if (bytesPerSec >= GB) return (bytesPerSec / GB).ToString("F2", CultureInfo.InvariantCulture) + "GB/s";
+        if (bytesPerSec >= 1024 * 1024) return (bytesPerSec / (1024 * 1024)).ToString("F1", CultureInfo.InvariantCulture) + "MB/s";
+        return (bytesPerSec / 1024).ToString("F0", CultureInfo.InvariantCulture) + "KB/s";
     }
 
     void StartPresentMon()
     {
         try
         {
+            string pmPath = Path.Combine(Path.GetDirectoryName(Application.ExecutablePath), "PresentMon.exe");
+            if (!File.Exists(pmPath)) return;
+
             presentMonProc = new Process();
-            presentMonProc.StartInfo.FileName = Path.Combine(
-                Path.GetDirectoryName(Application.ExecutablePath), "PresentMon.exe");
-            if (!File.Exists(presentMonProc.StartInfo.FileName))
-            {
-                // 没带 PresentMon.exe 就跳过帧率功能（旧版这里会回退到写死的本机路径，已移除）
-                return;
-            }
+            presentMonProc.StartInfo.FileName = pmPath;
             presentMonProc.StartInfo.Arguments = "--output_stdout --no_csv --no_console_stats --stop_existing_session";
             presentMonProc.StartInfo.UseShellExecute = false;
             presentMonProc.StartInfo.RedirectStandardOutput = true;
@@ -408,7 +901,7 @@ public class HardwareMonitor : Form
             presentMonProc.EnableRaisingEvents = true;
             presentMonProc.Start();
 
-            pmThread = new System.Threading.Thread(PresentMonReadLoop);
+            pmThread = new Thread(PresentMonReadLoop);
             pmThread.IsBackground = true;
             pmThread.Start();
         }
@@ -420,7 +913,7 @@ public class HardwareMonitor : Form
         try
         {
             string line;
-            while ((line = presentMonProc.StandardOutput.ReadLine()) != null)
+            while (presentMonProc != null && (line = presentMonProc.StandardOutput.ReadLine()) != null)
             {
                 var parts = line.Split(',');
                 if (colApp == -1)
@@ -435,18 +928,20 @@ public class HardwareMonitor : Form
                     if (colApp >= 0 && colPid >= 0 && colMsBetween >= 0) pmReady = true;
                     continue;
                 }
-                if (!pmReady || parts.Length <= colMsBetween) continue;
-                try
+                if (!pmReady || parts.Length <= colMsBetween || parts.Length <= colPid) continue;
+                int pid;
+                double msBetween;
+                if (!int.TryParse(parts[colPid].Trim(), NumberStyles.Integer, CultureInfo.InvariantCulture, out pid)) continue;
+                if (!double.TryParse(parts[colMsBetween].Trim(), NumberStyles.Float, CultureInfo.InvariantCulture, out msBetween)) continue;
+                if (msBetween <= 0) continue;
+                float fps = (float)(1000.0 / msBetween);
+                if (fps > 1000 || float.IsNaN(fps) || float.IsInfinity(fps)) continue;
+                int now = Environment.TickCount;
+                lock (fpsLock)
                 {
-                    string appName = parts[colApp].Trim();
-                    int pid = int.Parse(parts[colPid].Trim());
-                    double msBetween = double.Parse(parts[colMsBetween].Trim());
-                    if (msBetween <= 0) continue;
-                    float fps = (float)(1000.0 / msBetween);
-                    if (fps > 1000) continue;
-                    lock (fpsByPid) { fpsByPid[pid] = fps; nameByPid[pid] = appName; }
+                    fpsByPid[pid] = fps;
+                    fpsTickByPid[pid] = now;
                 }
-                catch { }
             }
         }
         catch { }
@@ -464,15 +959,38 @@ public class HardwareMonitor : Form
         catch { return 0; }
     }
 
-    void UpdateFpsDisplay()
+    string GetFpsText()
     {
         try
         {
             int fgPid = GetForegroundPid();
+            int now = Environment.TickCount;
             float fps = 0;
-            lock (fpsByPid)
+            lock (fpsLock)
             {
-                if (fgPid > 0 && fpsByPid.ContainsKey(fgPid)) fps = fpsByPid[fgPid];
+                // 清理已过期（> 3 秒无帧提交）的 PID，避免游戏关闭后帧率永远卡在最后数值
+                List<int> expired = null;
+                foreach (var kv in fpsTickByPid)
+                {
+                    if (unchecked(now - kv.Value) > FPS_EXPIRE_MS)
+                    {
+                        if (expired == null) expired = new List<int>();
+                        expired.Add(kv.Key);
+                    }
+                }
+                if (expired != null)
+                {
+                    foreach (int pid in expired)
+                    {
+                        fpsByPid.Remove(pid);
+                        fpsTickByPid.Remove(pid);
+                    }
+                }
+
+                if (fgPid > 0 && fpsByPid.ContainsKey(fgPid))
+                {
+                    fps = fpsByPid[fgPid];
+                }
                 else
                 {
                     float best = 0;
@@ -480,9 +998,9 @@ public class HardwareMonitor : Form
                     fps = best;
                 }
             }
-            lblFpsValue.Text = fps > 0 ? string.Format("{0:F0} FPS", fps) : "-- FPS";
+            return fps > 0 ? string.Format(CultureInfo.InvariantCulture, "{0:F0} FPS", fps) : "-- FPS";
         }
-        catch { }
+        catch { return "-- FPS"; }
     }
 
     protected override void OnPaint(PaintEventArgs e)
@@ -509,22 +1027,31 @@ public class HardwareMonitor : Form
     [STAThread]
     public static void Main()
     {
-        if (!EnsureHwInfoReady())
+        bool createdNew;
+        using (var mutex = new Mutex(true, "Global\\HardwareMonitoringAssistant_SingleInstance", out createdNew))
         {
-            if (MessageBox.Show(
-                    "没有 HWiNFO 就取不到温度（CPU / GPU / 硬盘温度会为空）。\r\n\r\n仍要继续运行吗？",
-                    "硬件监控", MessageBoxButtons.YesNo, MessageBoxIcon.Warning) != DialogResult.Yes)
+            if (!createdNew)
+            {
+                MessageBox.Show("硬件监控浮窗已在运行中（可在右下角托盘图标操作）。",
+                    "硬件监控", MessageBoxButtons.OK, MessageBoxIcon.Information);
                 return;
-        }
+            }
 
-        EnsureHwInfo();
-        Application.EnableVisualStyles();
-        Application.Run(new HardwareMonitor());
+            if (!EnsureHwInfoReady())
+            {
+                if (MessageBox.Show(
+                        "没有 HWiNFO 就取不到温度（CPU / GPU / 硬盘温度会为空）。\r\n\r\n仍要继续运行吗？",
+                        "硬件监控", MessageBoxButtons.YesNo, MessageBoxIcon.Warning) != DialogResult.Yes)
+                    return;
+            }
+
+            Application.EnableVisualStyles();
+            Application.Run(new HardwareMonitor());
+        }
     }
 
-    // ===== 没有 HWiNFO 时：尝试自动获取 =====
+    // ===== HWiNFO 自动获取与配置 =====
 
-    /// <summary>共享内存模式的 HWiNFO 配置模板（用户拿到的 HWiNFO 没有 INI 时靠它工作）。</summary>
     static readonly string[] HWINFO_INI_LINES = new string[]
     {
         "[Settings]",
@@ -548,6 +1075,42 @@ public class HardwareMonitor : Form
         "SensorsFontHeight=16",
     };
 
+    static void SetIniKey(List<string> lines, string key, string value, ref bool changed)
+    {
+        string prefix = key + "=";
+        string desired = prefix + value;
+        int found = -1;
+        for (int i = 0; i < lines.Count; i++)
+        {
+            if (lines[i].Trim().StartsWith(prefix, StringComparison.OrdinalIgnoreCase))
+            {
+                if (found < 0)
+                {
+                    found = i;
+                    if (!lines[i].Trim().Equals(desired, StringComparison.OrdinalIgnoreCase))
+                    {
+                        lines[i] = desired;
+                        changed = true;
+                    }
+                }
+                else
+                {
+                    // 移除重复键，避免旧的 SensorsSM=0 覆盖
+                    lines.RemoveAt(i);
+                    i--;
+                    changed = true;
+                }
+            }
+        }
+        if (found < 0)
+        {
+            int at = lines.FindIndex(l => l.Trim().Equals("[Settings]", StringComparison.OrdinalIgnoreCase));
+            if (at >= 0) lines.Insert(at + 1, desired);
+            else lines.Add(desired);
+            changed = true;
+        }
+    }
+
     static void EnsureHwInfoIni(string hwDir)
     {
         try
@@ -555,24 +1118,80 @@ public class HardwareMonitor : Form
             Directory.CreateDirectory(hwDir);
             string ini = Path.Combine(hwDir, "HWiNFO64.INI");
             if (!File.Exists(ini))
+            {
                 File.WriteAllLines(ini, HWINFO_INI_LINES, Encoding.ASCII);
+                return;
+            }
+
+            var lines = new List<string>(File.ReadAllLines(ini));
+            bool changed = false;
+            if (!lines.Exists(l => l.Trim().Equals("[Settings]", StringComparison.OrdinalIgnoreCase)))
+            {
+                lines.Insert(0, "[Settings]");
+                changed = true;
+            }
+            SetIniKey(lines, "SensorsSM", "1", ref changed);
+            SetIniKey(lines, "OpenSensors", "1", ref changed);
+
+            if (changed) File.WriteAllLines(ini, lines.ToArray(), Encoding.ASCII);
         }
         catch { }
     }
 
-    /// <summary>HWiNFO64.exe 是否已就位；没有就尝试下载或引导用户提供。</summary>
+    const string HWiNFO_MAP = "Global\\HWiNFO_SENS_SM2";
+
+    static string FindHwInfoExe(string appDir)
+    {
+        string[] cands = new string[]
+        {
+            Path.Combine(appDir, "HWiNFO", "HWiNFO64.exe"),
+            Path.Combine(appDir, "HWiNFO64.exe"),
+            Path.Combine(appDir, "..", "HWiNFO", "HWiNFO64.exe"),
+            Path.Combine(appDir, "..", "..", "HWiNFO", "HWiNFO64.exe"),
+        };
+        foreach (var c in cands)
+        {
+            try { if (File.Exists(c)) return Path.GetFullPath(c); } catch { }
+        }
+        try
+        {
+            foreach (var p in Process.GetProcessesByName("HWiNFO64"))
+            {
+                try { if (p.MainModule != null && File.Exists(p.MainModule.FileName)) return p.MainModule.FileName; } catch { }
+            }
+        }
+        catch { }
+        return null;
+    }
+
+    static bool HwInfoMapExists()
+    {
+        try
+        {
+            using (var mmf = MemoryMappedFile.OpenExisting(HWiNFO_MAP, MemoryMappedFileRights.Read))
+            { return true; }
+        }
+        catch { return false; }
+    }
+
     static bool EnsureHwInfoReady()
     {
         string appDir = Path.GetDirectoryName(Application.ExecutablePath);
         string hwDir = Path.Combine(appDir, "HWiNFO");
         string exe = Path.Combine(hwDir, "HWiNFO64.exe");
+
+        string foundExe = FindHwInfoExe(appDir);
+        if (foundExe != null)
+        {
+            EnsureHwInfoIni(Path.GetDirectoryName(foundExe));
+            return true;
+        }
+
         EnsureHwInfoIni(hwDir);
         if (File.Exists(exe)) return true;
 
-        // ① 先试直接下载（有些网络能过官方 CDN；被挡就走 ②）
         if (TryDownloadHwInfo(hwDir, exe)) return true;
 
-        // ② 引导用户：打开下载页 → 选文件 → 自动解压安装
         var r = MessageBox.Show(
             "缺少 HWiNFO64.exe —— 它是免费的硬件传感器工具，温度数据要靠它。\r\n\r\n" +
             "点【是】：打开官网下载页（下 Portable 便携版），下载完回来选文件\r\n" +
@@ -600,7 +1219,6 @@ public class HardwareMonitor : Form
         }
     }
 
-    /// <summary>从 zip 或单个 exe 安装到 hwDir。</summary>
     static bool InstallHwInfoFrom(string file, string hwDir, string exe)
     {
         try
@@ -646,7 +1264,6 @@ public class HardwareMonitor : Form
         }
     }
 
-    /// <summary>尝试直接下载官方便携包（失败返回 false，不抛异常）。</summary>
     static bool TryDownloadHwInfo(string hwDir, string exe)
     {
         try { ServicePointManager.SecurityProtocol = SecurityProtocolType.Tls12; }
@@ -676,40 +1293,96 @@ public class HardwareMonitor : Form
         return false;
     }
 
-    static void EnsureHwInfo()
+    /// <summary>
+    /// 确保 HWiNFO 正在发布共享内存数据：
+    ///   - forceRestart = false：如果共享内存已经可用且有读数，直接复用，不强杀用户自己开的 HWiNFO；
+    ///   - forceRestart = true（或共享内存不可用）：补 INI → 清多余实例 → 拉起并记录 PID → 等待映射就绪。
+    /// </summary>
+    static bool EnsureHwInfo(bool forceRestart)
     {
+        if (Interlocked.CompareExchange(ref hwRestarting, 1, 0) != 0) return false;
         string appDir = Path.GetDirectoryName(Application.ExecutablePath);
         string log = Path.Combine(appDir, "hwinfo_launch.log");
+        var sb = new StringBuilder();
         try
         {
+            if (!forceRestart && HwInfoMapExists())
+            {
+                var probe = HwInfoData.Read();
+                if (probe.Readings().Count > 0)
+                {
+                    sb.AppendLine("reused existing HWiNFO shared memory at " + DateTime.Now.ToString("HH:mm:ss"));
+                    File.WriteAllText(log, sb.ToString());
+                    return true;
+                }
+            }
+
+            string exe = FindHwInfoExe(appDir);
+            if (exe == null)
+            {
+                sb.AppendLine("exe not found in any candidate path (appDir=" + appDir + ")");
+                File.WriteAllText(log, sb.ToString());
+                return false;
+            }
+            sb.AppendLine("exe = " + exe);
+
+            string hwDir = Path.GetDirectoryName(exe);
+            EnsureHwInfoIni(hwDir);
+            sb.AppendLine("ini ensured at " + Path.Combine(hwDir, "HWiNFO64.INI"));
+
+            int killed = 0;
             foreach (var p in Process.GetProcessesByName("HWiNFO64"))
             {
-                try { p.Kill(); } catch { }
+                try { p.Kill(); killed++; } catch { }
+                finally { try { p.Dispose(); } catch { } }
             }
-            System.Threading.Thread.Sleep(2000);
+            if (killed > 0)
+            {
+                sb.AppendLine("killed " + killed + " instance(s)");
+                Thread.Sleep(2500);
+            }
 
-            string hwDir = Path.Combine(appDir, "HWiNFO");
-            EnsureHwInfoIni(hwDir);
-            string exe = Path.Combine(hwDir, "HWiNFO64.exe");
-            if (File.Exists(exe))
+            var psi = new ProcessStartInfo(exe);
+            psi.WorkingDirectory = hwDir;
+            psi.UseShellExecute = true;
+            using (var proc = Process.Start(psi))
             {
-                System.Diagnostics.Process.Start("cmd.exe",
-                    "/c start \"\" \"" + exe + "\"");
-                File.WriteAllText(log, "launched at " + DateTime.Now);
+                hwLaunchedByUs = true;
+                hwLaunchedPid = (proc != null) ? proc.Id : 0;
+                hwLastRestart = DateTime.Now;
             }
-            else
+            sb.AppendLine("launched (pid=" + hwLaunchedPid + ") at " + DateTime.Now.ToString("HH:mm:ss"));
+
+            bool ok = false;
+            for (int i = 0; i < 20; i++)
             {
-                File.WriteAllText(log, "exe not found: " + exe);
+                Thread.Sleep(1000);
+                if (HwInfoMapExists())
+                {
+                    ok = true;
+                    sb.AppendLine("shared memory ready after " + (i + 1) + "s");
+                    break;
+                }
             }
+            if (!ok) sb.AppendLine("WARN: shared memory never appeared（检查 INI 的 SensorsSM / 是否有安全软件拦截）");
+
+            File.WriteAllText(log, sb.ToString());
+            return ok;
         }
         catch (Exception ex)
         {
-            File.WriteAllText(log, "error: " + ex.Message + "\n" + ex.StackTrace);
+            sb.AppendLine("error: " + ex.Message);
+            try { File.WriteAllText(log, sb.ToString()); } catch { }
+            return false;
+        }
+        finally
+        {
+            Interlocked.Exchange(ref hwRestarting, 0);
         }
     }
 }
 
-// ===== HWiNFO 共享内存读取 =====
+// ===== HWiNFO 共享内存读取（按需读头 + 复用缓冲区，避免每 2 秒分配 31 MB LOH）=====
 class Reading
 {
     public string sensor;
@@ -719,7 +1392,11 @@ class Reading
 
 class HwInfoData
 {
-    System.Collections.Generic.List<Reading> list = new System.Collections.Generic.List<Reading>();
+    static readonly object bufLock = new object();
+    static byte[] sharedBuf = new byte[0];
+
+    List<Reading> list = new List<Reading>();
+    public long PollTime;
 
     public static HwInfoData Read()
     {
@@ -729,32 +1406,49 @@ class HwInfoData
             using (var mmf = MemoryMappedFile.OpenExisting("Global\\HWiNFO_SENS_SM2", MemoryMappedFileRights.Read))
             using (var view = mmf.CreateViewStream(0, 0, MemoryMappedFileAccess.Read))
             {
-                byte[] buf = new byte[view.Length];
-                view.Read(buf, 0, buf.Length);
-                if (BitConverter.ToUInt32(buf, 0) != 0x53695748) return d;
+                if (view.Length < 44) return d;
+                byte[] hdr = new byte[44];
+                if (ReadExact(view, hdr, 0, 44) < 44) return d;
+                if (BitConverter.ToUInt32(hdr, 0) != 0x53695748) return d;
 
-                uint offSensor = BitConverter.ToUInt32(buf, 20);
-                uint szSensor = BitConverter.ToUInt32(buf, 24);
-                uint nSensor = BitConverter.ToUInt32(buf, 28);
-                uint offReading = BitConverter.ToUInt32(buf, 32);
-                uint szReading = BitConverter.ToUInt32(buf, 36);
-                uint nReading = BitConverter.ToUInt32(buf, 40);
+                d.PollTime = BitConverter.ToInt64(hdr, 12);
+                uint offSensor = BitConverter.ToUInt32(hdr, 20);
+                uint szSensor = BitConverter.ToUInt32(hdr, 24);
+                uint nSensor = BitConverter.ToUInt32(hdr, 28);
+                uint offReading = BitConverter.ToUInt32(hdr, 32);
+                uint szReading = BitConverter.ToUInt32(hdr, 36);
+                uint nReading = BitConverter.ToUInt32(hdr, 40);
 
-                string[] sensorNames = new string[nSensor];
-                for (int i = 0; i < nSensor; i++)
+                if (szSensor < 264 || szReading < 292 || nSensor > 10000 || nReading > 100000) return d;
+
+                long endSensor = (long)offSensor + (long)nSensor * szSensor;
+                long endReading = (long)offReading + (long)nReading * szReading;
+                long needed = Math.Max(endSensor, endReading);
+                if (needed <= 44 || needed > view.Length || needed > 64 * 1024 * 1024) return d;
+
+                lock (bufLock)
                 {
-                    int b = (int)(offSensor + i * szSensor);
-                    sensorNames[i] = AStr(buf, b + 8, 256);
-                }
+                    if (sharedBuf.Length < needed) sharedBuf = new byte[needed];
+                    view.Position = 0;
+                    if (ReadExact(view, sharedBuf, 0, (int)needed) < needed) return d;
 
-                for (int j = 0; j < nReading; j++)
-                {
-                    int b = (int)(offReading + j * szReading);
-                    uint sidx = BitConverter.ToUInt32(buf, b + 4);
-                    string label = AStr(buf, b + 12, 256);
-                    double val = BitConverter.ToDouble(buf, b + 284);
-                    string sn = sidx < sensorNames.Length ? sensorNames[sidx] : "";
-                    d.list.Add(new Reading { sensor = sn, label = label, value = val });
+                    string[] sensorNames = new string[nSensor];
+                    for (int i = 0; i < nSensor; i++)
+                    {
+                        int b = (int)(offSensor + (uint)i * szSensor);
+                        sensorNames[i] = AStr(sharedBuf, b + 8, 256);
+                    }
+
+                    d.list.Capacity = (int)nReading;
+                    for (int j = 0; j < nReading; j++)
+                    {
+                        int b = (int)(offReading + (uint)j * szReading);
+                        uint sidx = BitConverter.ToUInt32(sharedBuf, b + 4);
+                        string label = AStr(sharedBuf, b + 12, 256);
+                        double val = BitConverter.ToDouble(sharedBuf, b + 284);
+                        string sn = sidx < sensorNames.Length ? sensorNames[sidx] : "";
+                        d.list.Add(new Reading { sensor = sn, label = label, value = val });
+                    }
                 }
             }
         }
@@ -762,10 +1456,21 @@ class HwInfoData
         return d;
     }
 
-    /// <summary>转成多平台匹配用的读数列表（HwInfoMatch 用）。</summary>
-    public System.Collections.Generic.List<HwReading> Readings()
+    static int ReadExact(Stream s, byte[] buf, int offset, int count)
     {
-        var res = new System.Collections.Generic.List<HwReading>(list.Count);
+        int total = 0;
+        while (total < count)
+        {
+            int n = s.Read(buf, offset + total, count - total);
+            if (n <= 0) break;
+            total += n;
+        }
+        return total;
+    }
+
+    public List<HwReading> Readings()
+    {
+        var res = new List<HwReading>(list.Count);
         foreach (var r in list)
         {
             var x = new HwReading();
@@ -776,7 +1481,6 @@ class HwInfoData
         }
         return res;
     }
-
 
     static string AStr(byte[] buf, int off, int n)
     {
