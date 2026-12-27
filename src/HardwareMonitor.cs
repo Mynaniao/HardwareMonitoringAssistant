@@ -91,17 +91,18 @@ public class HardwareMonitor : Form
     int currentCornerRadius = BASE_CORNER_RADIUS;
     int zCheckTick = 0;
 
-    static readonly float[] SCALE_PRESETS = new float[] { 0f, 1.0f, 1.15f, 1.25f, 1.35f, 1.5f, 1.75f, 2.0f };
+    static readonly float[] SCALE_PRESETS = new float[] { 0f, 1.0f, 1.25f, 1.5f, 1.75f, 1.92f, 2.1f, 2.3f, 2.5f };
     static readonly string[] SCALE_LABELS = new string[]
     {
         "自动适配（按屏幕）",
         "100% (250×162)",
-        "115% (288×186)",
         "125% (313×203)",
-        "135% (338×219)",
         "150% (375×243)",
         "175% (438×284)",
-        "200% (500×324)",
+        "192% (480×311)",
+        "210% (525×340)",
+        "230% (575×373)",
+        "250% (625×405)",
     };
 
     // ---- HWiNFO 数据源看门狗 ----
@@ -304,22 +305,14 @@ public class HardwareMonitor : Form
     {
         bool isPrimary = (scr == null || scr.Primary);
         float over = isPrimary ? primaryScaleOverride : secondaryScaleOverride;
-        if (over >= 0.8f && over <= 2.5f) return over;
+        if (over >= 0.8f && over <= 3.0f) return over;
 
         float dpiScale = GetScreenDpiScale(scr ?? Screen.PrimaryScreen);
         if (!isPrimary && dpiScale <= 1.05f && scr.Bounds.Width >= 1920)
         {
             // 副屏为 100% 缩放的高分屏（如 2048×1536 智能时钟副屏）时，
-            // 自动按主屏比例补偿到舒适阅读尺寸（约 1.35x = 338×219），避免字号过小
-            float primaryDpi = GetScreenDpiScale(Screen.PrimaryScreen);
-            if (primaryDpi > 1.05f)
-            {
-                float comp = (float)Math.Round(primaryDpi * 0.90f, 2);
-                if (comp < 1.25f) comp = 1.25f;
-                if (comp > 1.45f) comp = 1.45f;
-                return comp;
-            }
-            return 1.25f;
+            // 默认放大到 1.92x（480×311，较 1.35x 面积约放大 2 倍），便于桌面侧屏远距一眼看清
+            return 1.92f;
         }
         return dpiScale;
     }
@@ -332,7 +325,7 @@ public class HardwareMonitor : Form
     void ApplyScale(float scale)
     {
         if (scale < 0.8f) scale = 0.8f;
-        if (scale > 2.5f) scale = 2.5f;
+        if (scale > 3.0f) scale = 3.0f;
         currentScale = scale;
 
         int w = S(BASE_W, scale);
