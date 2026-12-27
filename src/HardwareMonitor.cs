@@ -79,7 +79,8 @@ public class HardwareMonitor : Form
     const float BASE_FONT_PX = 13.333f; // 10pt @ 96 DPI，使用 Pixel 单位保证跨 DPI 精确一致
     const int SNAP_DISTANCE = 30;
     const int REFRESH_INTERVAL = 2000;
-    const int RIGHT_SNAP_OFFSET = 1;
+    const int RIGHT_SNAP_OFFSET = 0;
+    const int BOTTOM_SNAP_MARGIN = 6; // 贴底边时留出少量边距（按屏幕缩放），避免底边绿框被切/贴死屏幕下沿
     const double GB = 1024.0 * 1024.0 * 1024.0;
     const string AUTOSTART_TASK_NAME = "HardwareMonitorOverlay";
     const int SETTINGS_VERSION = 2;
@@ -333,7 +334,8 @@ public class HardwareMonitor : Form
         currentCornerRadius = Math.Max(8, S(BASE_CORNER_RADIUS, scale));
 
         this.Size = new Size(w, h);
-        IntPtr hrgn = CreateRoundRectRgn(0, 0, w, h, currentCornerRadius, currentCornerRadius);
+        // GDI CreateRoundRectRgn 右/下边界不包含在区域内，传 w+1/h+1 防止右/下边缘绿框被裁掉
+        IntPtr hrgn = CreateRoundRectRgn(0, 0, w + 1, h + 1, currentCornerRadius, currentCornerRadius);
         try
         {
             Region oldRegion = this.Region;
@@ -925,6 +927,7 @@ public class HardwareMonitor : Form
     {
         var area = Screen.FromControl(this).WorkingArea;
         int snap = S(SNAP_DISTANCE, currentScale);
+        int bottomMargin = S(BOTTOM_SNAP_MARGIN, currentScale);
         int x = this.Location.X;
         int y = this.Location.Y;
 
@@ -932,7 +935,7 @@ public class HardwareMonitor : Form
         else if (x + this.Width > area.Right - snap) x = area.Right - this.Width + RIGHT_SNAP_OFFSET;
 
         if (y < area.Top + snap) y = area.Top;
-        else if (y + this.Height > area.Bottom - snap) y = area.Bottom - this.Height;
+        else if (y + this.Height > area.Bottom - snap) y = area.Bottom - this.Height - bottomMargin;
 
         this.Location = new Point(x, y);
     }
@@ -1411,14 +1414,19 @@ public class HardwareMonitor : Form
             Color.FromArgb(35, 35, 50), Color.FromArgb(15, 15, 25), 90f))
             g.FillRectangle(brush, this.ClientRectangle);
         float penW = Math.Max(1.2f, 1.5f * currentScale);
+        float half = penW / 2f;
+        float left = half;
+        float top = half;
+        float right = this.Width - 1f - half;
+        float bottom = this.Height - 1f - half;
+        float d = Math.Max(4f, currentCornerRadius - penW);
         using (var pen = new Pen(Color.FromArgb(0, 200, 80), penW))
         using (var path = new GraphicsPath())
         {
-            int d = currentCornerRadius;
-            path.AddArc(0, 0, d, d, 180, 90);
-            path.AddArc(this.Width - d - 1, 0, d, d, 270, 90);
-            path.AddArc(this.Width - d - 1, this.Height - d - 1, d, d, 0, 90);
-            path.AddArc(0, this.Height - d - 1, d, d, 90, 90);
+            path.AddArc(left, top, d, d, 180, 90);
+            path.AddArc(right - d, top, d, d, 270, 90);
+            path.AddArc(right - d, bottom - d, d, d, 0, 90);
+            path.AddArc(left, bottom - d, d, d, 90, 90);
             path.CloseFigure();
             g.DrawPath(pen, path);
         }
