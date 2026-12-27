@@ -13,6 +13,7 @@ using System.Text;
 using System.Threading;
 using System.Threading.Tasks;
 using System.Windows.Forms;
+using Microsoft.Win32;
 
 public class HardwareMonitor : Form
 {
@@ -68,9 +69,11 @@ public class HardwareMonitor : Form
     const int GWL_EXSTYLE = -20;
     const int WS_EX_TOPMOST = 0x00000008;
     const int WS_EX_TRANSPARENT = 0x00000020;
+    const int WS_EX_NOACTIVATE = 0x08000000;
     const uint GW_HWNDPREV = 3;
     const uint MONITOR_DEFAULTTONEAREST = 2;
     const int WM_DPICHANGED = 0x02E0;
+    const string SMARTCLOCK_ISOLATED_MUTEX = "Local\\SmartClockIsolated_v1";
 
     // 基准逻辑尺寸（1.0x = 96 DPI）
     const int BASE_W = 250;
@@ -92,6 +95,13 @@ public class HardwareMonitor : Form
     int currentCornerRadius = BASE_CORNER_RADIUS;
     bool isScaling = false;
     int zCheckTick = 0;
+    bool hasPrimaryPos = false;
+    Point primaryPos = Point.Empty;
+    bool hasSecondaryPos = false;
+    Point secondaryPos = Point.Empty;
+    bool preferSecondaryOnPlug = true;
+    bool lastSmartClockIsolated = false;
+    System.Windows.Forms.Timer displayChangeTimer;
 
     static readonly float[] SCALE_PRESETS = new float[] { 0f, 1.0f, 1.25f, 1.5f, 1.75f, 1.92f, 2.1f, 2.3f, 2.5f };
     static readonly string[] SCALE_LABELS = new string[]
@@ -231,10 +241,31 @@ public class HardwareMonitor : Form
         BindDrag(this);
         foreach (Control c in this.Controls) BindDrag(c);
 
+        // 监听显示拓扑变化（副屏插拔 / 软断副屏 / 休眠唤醒）：防抖 1.2s 后自动归位并切换匹配缩放
+        displayChangeTimer = new System.Windows.Forms.Timer();
+        displayChangeTimer.Interval = 1200;
+        displayChangeTimer.Tick += (s, e) =>
+        {
+            displayChangeTimer.Stop();
+            OnDisplayTopologySettled();
+        };
+        SystemEvents.DisplaySettingsChanged += OnSystemDisplaySettingsChanged;
+
         rightClickTimer = new System.Windows.Forms.Timer();
         rightClickTimer.Interval = 150;
         rightClickTimer.Tick += (s, e) =>
         {
+            bool scIsolated = IsSmartClockIsolated();
+            if (scIsolated != lastSmartClockIsolated)
+            {
+                lastSmartClockIsolated = scIsolated;
+                UpdateClickThrough();
+            }
+
+            // SmartClock 处于「主副屏隔离」期间且本浮窗在副屏上：暂停右键解锁与 SetWindowPos 置顶轮询，零干扰全屏游戏
+            bool suppressForIsolation = scIsolated && !Screen.FromControl(this).Primary;
+            if (suppressForIsolation) return;
+
             if (locked && this.Visible && (GetAsyncKeyState(0x02) & 0x8000) != 0)
             {
                 var p = Cursor.Position;
@@ -433,6 +464,103 @@ public class HardwareMonitor : Form
             return;
         }
         base.WndProc(ref m);
+    }
+
+    static bool IsSmartClockIsolated()
+    {
+        try
+        {
+            Mutex m;
+            if (Mutex.TryOpenExisting(SMARTCLOCK_ISOLATED_MUTEX, out m))
+            {
+                m.Dispose();
+                return true;
+            }
+        }
+        catch { }
+        return false;
+    }
+
+    static Screen FindSecondaryScreenOnly()
+    {
+        Screen clockScreen = FindSmartClockScreen();
+        if (clockScreen != null && !clockScreen.Primary) return clockScreen;
+        foreach (Screen scr in Screen.AllScreens)
+        {
+            if (!scr.Primary) return scr;
+        }
+        return null;
+    }
+
+    void OnSystemDisplaySettingsChanged(object sender, EventArgs e)
+    {
+        try
+        {
+            if (this.IsDisposed || !this.IsHandleCreated) return;
+            this.BeginInvoke(new Action(() =>
+            {
+                if (displayChangeTimer != null)
+                {
+                    displayChangeTimer.Stop();
+                    displayChangeTimer.Start();
+                }
+            }));
+        }
+        catch { }
+    }
+
+    /// <summary>
+    /// 显示拓扑稳定后的自动自适应：
+    /// - 副屏断开（物理拔线 / 软断副屏）：保留已保存的副屏坐标不覆盖，自动切回主屏并采用主屏合理缩放；
+    /// - 副屏恢复连接（且用户倾向放在副屏）：自动迁回副屏已记忆坐标与副屏缩放，并保持在 SmartClock 上层。
+    /// </summary>
+    void OnDisplayTopologySettled()
+    {
+        try
+        {
+            if (dragging || this.IsDisposed) return;
+            Screen sec = FindSecondaryScreenOnly();
+            if (sec != null && preferSecondaryOnPlug)
+            {
+                Screen cur = Screen.FromControl(this);
+                bool needMoveToSec = cur.Primary || !sec.Bounds.Contains(this.Location.X + 20, this.Location.Y + 20);
+                float targetScale = GetTargetScaleForScreen(sec);
+                ApplyScale(targetScale);
+                if (needMoveToSec)
+                {
+                    Point targetPos = (hasSecondaryPos && sec.Bounds.Contains(secondaryPos.X + 20, secondaryPos.Y + 20))
+                        ? ClampLocationToScreen(secondaryPos, sec)
+                        : DefaultLocationOnScreen(sec);
+                    isScaling = true;
+                    try { this.Location = targetPos; }
+                    finally { isScaling = false; }
+                }
+                else
+                {
+                    isScaling = true;
+                    try { this.Location = ClampLocationToScreen(this.Location, sec); }
+                    finally { isScaling = false; }
+                }
+                UpdateScaleMenuChecks();
+                if (!lastSmartClockIsolated)
+                    SetWindowPos(this.Handle, HWND_TOPMOST, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
+            }
+            else if (sec == null)
+            {
+                // 副屏断开：切回主屏并使用主屏缩放，故意不调 SaveSettings() 以保护 SecondaryX/Y 不被冲掉
+                Screen pri = Screen.PrimaryScreen;
+                ApplyScale(GetTargetScaleForScreen(pri));
+                Point targetPos = (hasPrimaryPos && pri.Bounds.Contains(primaryPos.X + 20, primaryPos.Y + 20))
+                    ? ClampLocationToScreen(primaryPos, pri)
+                    : DefaultLocationOnScreen(pri);
+                isScaling = true;
+                try { this.Location = targetPos; }
+                finally { isScaling = false; }
+                UpdateScaleMenuChecks();
+                SetWindowPos(this.Handle, HWND_TOPMOST, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
+            }
+        }
+        catch { }
     }
 
     /// <summary>
@@ -859,6 +987,10 @@ public class HardwareMonitor : Form
             int ver = 0;
             int x = 0, y = 0;
             bool gotX = false, gotY = false;
+            int px = 0, py = 0;
+            bool gotPx = false, gotPy = false;
+            int sx = 0, sy = 0;
+            bool gotSx = false, gotSy = false;
 
             foreach (string raw in File.ReadAllLines(path))
             {
@@ -871,19 +1003,49 @@ public class HardwareMonitor : Form
                 if (k.Equals("FormatVersion", StringComparison.OrdinalIgnoreCase) && int.TryParse(v, out iv)) ver = iv;
                 else if (k.Equals("X", StringComparison.OrdinalIgnoreCase) && int.TryParse(v, out iv)) { x = iv; gotX = true; }
                 else if (k.Equals("Y", StringComparison.OrdinalIgnoreCase) && int.TryParse(v, out iv)) { y = iv; gotY = true; }
+                else if (k.Equals("PrimaryX", StringComparison.OrdinalIgnoreCase) && int.TryParse(v, out iv)) { px = iv; gotPx = true; }
+                else if (k.Equals("PrimaryY", StringComparison.OrdinalIgnoreCase) && int.TryParse(v, out iv)) { py = iv; gotPy = true; }
+                else if (k.Equals("SecondaryX", StringComparison.OrdinalIgnoreCase) && int.TryParse(v, out iv)) { sx = iv; gotSx = true; }
+                else if (k.Equals("SecondaryY", StringComparison.OrdinalIgnoreCase) && int.TryParse(v, out iv)) { sy = iv; gotSy = true; }
+                else if (k.Equals("PreferSecondary", StringComparison.OrdinalIgnoreCase) && int.TryParse(v, out iv)) preferSecondaryOnPlug = (iv != 0);
                 else if (k.Equals("PrimaryScale", StringComparison.OrdinalIgnoreCase) && float.TryParse(v, NumberStyles.Float, CultureInfo.InvariantCulture, out fv)) primaryScaleOverride = fv;
                 else if (k.Equals("SecondaryScale", StringComparison.OrdinalIgnoreCase) && float.TryParse(v, NumberStyles.Float, CultureInfo.InvariantCulture, out fv)) secondaryScaleOverride = fv;
             }
 
-            // 旧版非 Per-Monitor DPI 坐标（无 FormatVersion=2）丢弃，让新版自动落到副屏默认位置
-            if (ver < SETTINGS_VERSION || !gotX || !gotY) return false;
+            if (gotPx && gotPy) { hasPrimaryPos = true; primaryPos = new Point(px, py); }
+            if (gotSx && gotSy) { hasSecondaryPos = true; secondaryPos = new Point(sx, sy); }
 
-            foreach (Screen scr in Screen.AllScreens)
+            // 旧版非 Per-Monitor DPI 坐标（无 FormatVersion=2）丢弃，让新版自动落到副屏默认位置
+            if (ver < SETTINGS_VERSION || (!gotX && !gotPx && !gotSx)) return false;
+
+            // 兼容旧 FormatVersion=2 仅有 X/Y 的配置：若 X/Y 不在主屏内，自动作为副屏坐标记住
+            if (gotX && gotY && !hasSecondaryPos && !Screen.PrimaryScreen.Bounds.Contains(x + 20, y + 20))
             {
-                if (scr.Bounds.Contains(x + 20, y + 20))
+                hasSecondaryPos = true;
+                secondaryPos = new Point(x, y);
+            }
+
+            Screen sec = FindSecondaryScreenOnly();
+            if (sec != null && preferSecondaryOnPlug && hasSecondaryPos && sec.Bounds.Contains(secondaryPos.X + 20, secondaryPos.Y + 20))
+            {
+                savedPos = secondaryPos;
+                return true;
+            }
+            if (sec == null && hasPrimaryPos && Screen.PrimaryScreen.Bounds.Contains(primaryPos.X + 20, primaryPos.Y + 20))
+            {
+                savedPos = primaryPos;
+                return true;
+            }
+
+            if (gotX && gotY)
+            {
+                foreach (Screen scr in Screen.AllScreens)
                 {
-                    savedPos = new Point(x, y);
-                    return true;
+                    if (scr.Bounds.Contains(x + 20, y + 20))
+                    {
+                        savedPos = new Point(x, y);
+                        return true;
+                    }
                 }
             }
         }
@@ -895,10 +1057,37 @@ public class HardwareMonitor : Form
     {
         try
         {
+            Screen cur = Screen.FromControl(this);
+            bool hasSecNow = (FindSecondaryScreenOnly() != null);
+            if (cur != null && !cur.Primary)
+            {
+                hasSecondaryPos = true;
+                secondaryPos = this.Location;
+                preferSecondaryOnPlug = true;
+            }
+            else
+            {
+                hasPrimaryPos = true;
+                primaryPos = this.Location;
+                // 只有在「副屏当前已连接，用户却主动拖回主屏」时才取消自动回副屏倾向
+                if (hasSecNow) preferSecondaryOnPlug = false;
+            }
+
             var sb = new StringBuilder();
             sb.AppendLine("FormatVersion=" + SETTINGS_VERSION);
             sb.AppendLine("X=" + this.Location.X);
             sb.AppendLine("Y=" + this.Location.Y);
+            if (hasPrimaryPos)
+            {
+                sb.AppendLine("PrimaryX=" + primaryPos.X);
+                sb.AppendLine("PrimaryY=" + primaryPos.Y);
+            }
+            if (hasSecondaryPos)
+            {
+                sb.AppendLine("SecondaryX=" + secondaryPos.X);
+                sb.AppendLine("SecondaryY=" + secondaryPos.Y);
+            }
+            sb.AppendLine("PreferSecondary=" + (preferSecondaryOnPlug ? "1" : "0"));
             sb.AppendLine("PrimaryScale=" + primaryScaleOverride.ToString("0.##", CultureInfo.InvariantCulture));
             sb.AppendLine("SecondaryScale=" + secondaryScaleOverride.ToString("0.##", CultureInfo.InvariantCulture));
             File.WriteAllText(SettingsFilePath(), sb.ToString(), Encoding.ASCII);
@@ -908,6 +1097,8 @@ public class HardwareMonitor : Form
 
     protected override void OnFormClosing(FormClosingEventArgs e)
     {
+        try { SystemEvents.DisplaySettingsChanged -= OnSystemDisplaySettingsChanged; } catch { }
+        try { if (displayChangeTimer != null) { displayChangeTimer.Stop(); displayChangeTimer.Dispose(); } } catch { }
         try { if (timer != null) { timer.Stop(); timer.Dispose(); } } catch { }
         try { if (rightClickTimer != null) { rightClickTimer.Stop(); rightClickTimer.Dispose(); } } catch { }
         try { if (trayIcon != null) { trayIcon.Visible = false; trayIcon.Dispose(); } } catch { }
@@ -960,9 +1151,12 @@ public class HardwareMonitor : Form
 
     void UpdateClickThrough()
     {
+        bool forcePassive = lastSmartClockIsolated && !Screen.FromControl(this).Primary;
         int style = GetWindowLong(this.Handle, GWL_EXSTYLE);
-        if (locked) style |= WS_EX_TRANSPARENT;
+        if (locked || forcePassive) style |= WS_EX_TRANSPARENT;
         else style &= ~WS_EX_TRANSPARENT;
+        if (forcePassive) style |= WS_EX_NOACTIVATE;
+        else style &= ~WS_EX_NOACTIVATE;
         SetWindowLong(this.Handle, GWL_EXSTYLE, style);
     }
 
@@ -1374,7 +1568,17 @@ public class HardwareMonitor : Form
                     if (colApp >= 0 && colPid >= 0 && colMsBetween >= 0) pmReady = true;
                     continue;
                 }
-                if (!pmReady || parts.Length <= colMsBetween || parts.Length <= colPid) continue;
+                if (!pmReady || parts.Length <= colMsBetween || parts.Length <= colPid || parts.Length <= colApp) continue;
+                string appName = parts[colApp].Trim();
+                // 过滤副屏 SmartClock、本浮窗及桌面系统外壳进程，防止 1Hz 时钟刷屏污染 FPS 读数
+                if (appName.Equals("SmartClock.exe", StringComparison.OrdinalIgnoreCase)
+                    || appName.Equals("HardwareMonitor.exe", StringComparison.OrdinalIgnoreCase)
+                    || appName.Equals("硬件监控.exe", StringComparison.OrdinalIgnoreCase)
+                    || appName.Equals("dwm.exe", StringComparison.OrdinalIgnoreCase)
+                    || appName.Equals("explorer.exe", StringComparison.OrdinalIgnoreCase)
+                    || appName.Equals("TextInputHost.exe", StringComparison.OrdinalIgnoreCase)
+                    || appName.Equals("SearchHost.exe", StringComparison.OrdinalIgnoreCase))
+                    continue;
                 int pid;
                 double msBetween;
                 if (!int.TryParse(parts[colPid].Trim(), NumberStyles.Integer, CultureInfo.InvariantCulture, out pid)) continue;
@@ -1457,7 +1661,7 @@ public class HardwareMonitor : Form
         using (var brush = new LinearGradientBrush(this.ClientRectangle,
             Color.FromArgb(35, 35, 50), Color.FromArgb(15, 15, 25), 90f))
             g.FillRectangle(brush, this.ClientRectangle);
-        float penW = Math.Max(1.2f, 1.5f * currentScale);
+        float penW = 1.0f;
         float half = penW / 2f;
         float left = half;
         float top = half;
