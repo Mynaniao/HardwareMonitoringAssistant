@@ -90,6 +90,7 @@ public class HardwareMonitor : Form
     float primaryScaleOverride = 0f;   // 0 = 自动适配
     float secondaryScaleOverride = 0f; // 0 = 自动适配
     int currentCornerRadius = BASE_CORNER_RADIUS;
+    bool isScaling = false;
     int zCheckTick = 0;
 
     static readonly float[] SCALE_PRESETS = new float[] { 0f, 1.0f, 1.25f, 1.5f, 1.75f, 1.92f, 2.1f, 2.3f, 2.5f };
@@ -129,6 +130,8 @@ public class HardwareMonitor : Form
 
     // ---- UI 控件 ----
     Font uiFont;
+    // 缓存不同缩放档位的 Font，运行期绝不 Dispose 正在被 Label 引用的 Font（防止跨屏拖动触发 WM_DPICHANGED 时出现 GDI+ "参数无效" 红叉崩溃）
+    readonly Dictionary<int, Font> fontCache = new Dictionary<int, Font>();
     Label lblCpuName, lblCpuPct, lblCpuTemp;
     Label lblRamName, lblRamPct, lblRamGb;
     Label lblGpuName, lblGpuPct, lblGpuTemp, lblGpuGb;
@@ -187,7 +190,7 @@ public class HardwareMonitor : Form
         this.ShowInTaskbar = false;
         this.DoubleBuffered = true;
 
-        uiFont = new Font("Consolas", BASE_FONT_PX, FontStyle.Bold, GraphicsUnit.Pixel);
+        uiFont = GetOrCreateFont(1.0f);
 
         lblCpuName = MakeLabel("CPU");
         lblCpuPct = MakeLabel("");
@@ -323,71 +326,98 @@ public class HardwareMonitor : Form
         return (int)Math.Round(basePx * scale);
     }
 
+    Font GetOrCreateFont(float scale)
+    {
+        float px = BASE_FONT_PX * scale;
+        int key = (int)Math.Round(px * 2f); // 0.5px 精度缓存，主副屏来回拖动零分配、零销毁
+        Font f;
+        if (!fontCache.TryGetValue(key, out f))
+        {
+            f = new Font("Consolas", key / 2f, FontStyle.Bold, GraphicsUnit.Pixel);
+            fontCache[key] = f;
+        }
+        return f;
+    }
+
     void ApplyScale(float scale)
     {
+        if (isScaling) return;
         if (scale < 0.8f) scale = 0.8f;
         if (scale > 3.0f) scale = 3.0f;
-        currentScale = scale;
 
         int w = S(BASE_W, scale);
         int h = S(BASE_H, scale);
-        currentCornerRadius = Math.Max(8, S(BASE_CORNER_RADIUS, scale));
+        if (w <= 4 || h <= 4) return;
+        if (Math.Abs(scale - currentScale) < 0.01f && this.Width == w && this.Height == h && uiFont != null)
+            return;
 
-        this.Size = new Size(w, h);
-        // GDI CreateRoundRectRgn 右/下边界不包含在区域内，传 w+1/h+1 防止右/下边缘绿框被裁掉
-        IntPtr hrgn = CreateRoundRectRgn(0, 0, w + 1, h + 1, currentCornerRadius, currentCornerRadius);
+        isScaling = true;
+        this.SuspendLayout();
         try
         {
-            Region oldRegion = this.Region;
-            this.Region = Region.FromHrgn(hrgn);
-            if (oldRegion != null) oldRegion.Dispose();
+            currentScale = scale;
+            currentCornerRadius = Math.Max(8, S(BASE_CORNER_RADIUS, scale));
+
+            this.Size = new Size(w, h);
+            // GDI CreateRoundRectRgn 右/下边界不包含在区域内，传 w+1/h+1 防止右/下边缘绿框被裁掉
+            IntPtr hrgn = CreateRoundRectRgn(0, 0, w + 1, h + 1, currentCornerRadius, currentCornerRadius);
+            try
+            {
+                Region oldRegion = this.Region;
+                this.Region = Region.FromHrgn(hrgn);
+                if (oldRegion != null) oldRegion.Dispose();
+            }
+            finally { if (hrgn != IntPtr.Zero) DeleteObject(hrgn); }
+
+            // 复用缓存字体，绝不在布局/重绘过程中 Dispose 旧字体
+            uiFont = GetOrCreateFont(scale);
+
+            int c1 = S(10, scale), c2 = S(56, scale), c3 = S(100, scale), c4 = S(155, scale);
+            int lh = S(22, scale);
+            LayoutLabel(lblCpuName, c1, S(12, scale), S(46, scale), lh);
+            LayoutLabel(lblCpuPct, c2, S(12, scale), S(42, scale), lh);
+            LayoutLabel(lblCpuTemp, c3, S(12, scale), S(52, scale), lh);
+
+            LayoutLabel(lblRamName, c1, S(36, scale), S(44, scale), lh);
+            LayoutLabel(lblRamPct, c2, S(36, scale), S(42, scale), lh);
+            LayoutLabel(lblRamGb, c4, S(36, scale), S(92, scale), lh);
+
+            LayoutLabel(lblGpuName, c1, S(60, scale), S(44, scale), lh);
+            LayoutLabel(lblGpuPct, c2, S(60, scale), S(42, scale), lh);
+            LayoutLabel(lblGpuTemp, c3, S(60, scale), S(52, scale), lh);
+            LayoutLabel(lblGpuGb, c4, S(60, scale), S(92, scale), lh);
+
+            LayoutLabel(lblDiskName, c1, S(84, scale), S(44, scale), lh);
+            LayoutLabel(lblDiskPct, c2, S(84, scale), S(42, scale), lh);
+            LayoutLabel(lblDiskTemp, c3, S(84, scale), S(52, scale), lh);
+            LayoutLabel(lblDiskGb, c4, S(84, scale), S(92, scale), lh);
+
+            LayoutLabel(lblIO, S(42, scale), S(108, scale), S(198, scale), lh);
+
+            LayoutLabel(lblFpsName, c1, S(132, scale), S(44, scale), lh);
+            LayoutLabel(lblFpsValue, c2, S(132, scale), S(100, scale), lh);
         }
-        finally { if (hrgn != IntPtr.Zero) DeleteObject(hrgn); }
-
-        Font oldFont = uiFont;
-        uiFont = new Font("Consolas", BASE_FONT_PX * scale, FontStyle.Bold, GraphicsUnit.Pixel);
-
-        int c1 = S(10, scale), c2 = S(56, scale), c3 = S(100, scale), c4 = S(155, scale);
-        int lh = S(22, scale);
-        LayoutLabel(lblCpuName, c1, S(12, scale), S(46, scale), lh);
-        LayoutLabel(lblCpuPct, c2, S(12, scale), S(42, scale), lh);
-        LayoutLabel(lblCpuTemp, c3, S(12, scale), S(52, scale), lh);
-
-        LayoutLabel(lblRamName, c1, S(36, scale), S(44, scale), lh);
-        LayoutLabel(lblRamPct, c2, S(36, scale), S(42, scale), lh);
-        LayoutLabel(lblRamGb, c4, S(36, scale), S(92, scale), lh);
-
-        LayoutLabel(lblGpuName, c1, S(60, scale), S(44, scale), lh);
-        LayoutLabel(lblGpuPct, c2, S(60, scale), S(42, scale), lh);
-        LayoutLabel(lblGpuTemp, c3, S(60, scale), S(52, scale), lh);
-        LayoutLabel(lblGpuGb, c4, S(60, scale), S(92, scale), lh);
-
-        LayoutLabel(lblDiskName, c1, S(84, scale), S(44, scale), lh);
-        LayoutLabel(lblDiskPct, c2, S(84, scale), S(42, scale), lh);
-        LayoutLabel(lblDiskTemp, c3, S(84, scale), S(52, scale), lh);
-        LayoutLabel(lblDiskGb, c4, S(84, scale), S(92, scale), lh);
-
-        LayoutLabel(lblIO, S(42, scale), S(108, scale), S(198, scale), lh);
-
-        LayoutLabel(lblFpsName, c1, S(132, scale), S(44, scale), lh);
-        LayoutLabel(lblFpsValue, c2, S(132, scale), S(100, scale), lh);
-
-        if (oldFont != null) oldFont.Dispose();
+        finally
+        {
+            this.ResumeLayout(true);
+            isScaling = false;
+        }
         this.Invalidate();
     }
 
     void LayoutLabel(Label lbl, int x, int y, int w, int h)
     {
-        lbl.Font = uiFont;
+        if (!ReferenceEquals(lbl.Font, uiFont)) lbl.Font = uiFont;
         lbl.Location = new Point(x, y);
         lbl.Size = new Size(w, h);
     }
 
     protected override void WndProc(ref Message m)
     {
-        if (m.Msg == WM_DPICHANGED && !dragging)
+        if (m.Msg == WM_DPICHANGED)
         {
-            base.WndProc(ref m);
+            // 拖动中或正在缩放时跳过重入，避免 WinForms 在 Size/Location 改动瞬间重复触发缩放
+            if (dragging || isScaling) return;
             try
             {
                 Screen scr = Screen.FromControl(this);
@@ -766,7 +796,12 @@ public class HardwareMonitor : Form
                     int cx = this.Location.X + this.Width / 2;
                     int cy = this.Location.Y + this.Height / 2;
                     ApplyScale(target);
-                    this.Location = ClampLocationToScreen(new Point(cx - this.Width / 2, cy - this.Height / 2), scr);
+                    isScaling = true;
+                    try
+                    {
+                        this.Location = ClampLocationToScreen(new Point(cx - this.Width / 2, cy - this.Height / 2), scr);
+                    }
+                    finally { isScaling = false; }
                     UpdateScaleMenuChecks();
                 }
                 SnapToEdge();
@@ -877,7 +912,15 @@ public class HardwareMonitor : Form
         try { if (rightClickTimer != null) { rightClickTimer.Stop(); rightClickTimer.Dispose(); } } catch { }
         try { if (trayIcon != null) { trayIcon.Visible = false; trayIcon.Dispose(); } } catch { }
         try { if (trayIconObj != null) trayIconObj.Dispose(); } catch { }
-        try { if (uiFont != null) uiFont.Dispose(); } catch { }
+        try
+        {
+            foreach (var f in fontCache.Values)
+            {
+                try { if (f != null) f.Dispose(); } catch { }
+            }
+            fontCache.Clear();
+        }
+        catch { }
         try { if (cpuPdh != null) cpuPdh.Dispose(); } catch { }
         try { if (diskReadPc != null) diskReadPc.Dispose(); } catch { }
         try { if (diskWritePc != null) diskWritePc.Dispose(); } catch { }
@@ -1408,6 +1451,7 @@ public class HardwareMonitor : Form
     protected override void OnPaint(PaintEventArgs e)
     {
         base.OnPaint(e);
+        if (this.ClientRectangle.Width <= 4 || this.ClientRectangle.Height <= 4) return;
         var g = e.Graphics;
         g.SmoothingMode = SmoothingMode.AntiAlias;
         using (var brush = new LinearGradientBrush(this.ClientRectangle,
