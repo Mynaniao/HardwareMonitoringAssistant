@@ -34,37 +34,93 @@ public class HardwareMonitor : Form
     static extern uint GetWindowThreadProcessId(IntPtr hWnd, out uint lpdProcessId);
     [DllImport("user32.dll")]
     static extern bool DestroyIcon(IntPtr hIcon);
+    [DllImport("user32.dll")]
+    static extern IntPtr GetWindow(IntPtr hWnd, uint uCmd);
+    [DllImport("user32.dll")]
+    static extern bool IsWindowVisible(IntPtr hWnd);
+    [DllImport("user32.dll")]
+    static extern bool GetWindowRect(IntPtr hWnd, out RECT lpRect);
+    [DllImport("user32.dll", CharSet = CharSet.Unicode)]
+    static extern int GetClassName(IntPtr hWnd, StringBuilder lpClassName, int nMaxCount);
+    [DllImport("user32.dll", CharSet = CharSet.Unicode)]
+    static extern int GetWindowText(IntPtr hWnd, StringBuilder lpString, int nMaxCount);
+    [DllImport("user32.dll")]
+    static extern bool EnumWindows(EnumWindowsProc lpEnumFunc, IntPtr lParam);
+    delegate bool EnumWindowsProc(IntPtr hWnd, IntPtr lParam);
+    [DllImport("user32.dll")]
+    static extern bool SetProcessDpiAwarenessContext(IntPtr dpiContext);
+    [DllImport("shcore.dll")]
+    static extern int SetProcessDpiAwareness(int awareness);
+    [DllImport("user32.dll")]
+    static extern IntPtr MonitorFromPoint(POINT pt, uint dwFlags);
+    [DllImport("shcore.dll")]
+    static extern int GetDpiForMonitor(IntPtr hmonitor, int dpiType, out uint dpiX, out uint dpiY);
+
+    [StructLayout(LayoutKind.Sequential)]
+    struct RECT { public int Left, Top, Right, Bottom; }
+    [StructLayout(LayoutKind.Sequential)]
+    struct POINT { public int X, Y; }
 
     static readonly IntPtr HWND_TOPMOST = new IntPtr(-1);
     const uint SWP_NOMOVE = 0x0002;
     const uint SWP_NOSIZE = 0x0001;
+    const uint SWP_NOACTIVATE = 0x0010;
     const int GWL_EXSTYLE = -20;
-    const int WS_EX_TRANSPARENT = 0x20;
+    const int WS_EX_TOPMOST = 0x00000008;
+    const int WS_EX_TRANSPARENT = 0x00000020;
+    const uint GW_HWNDPREV = 3;
+    const uint MONITOR_DEFAULTTONEAREST = 2;
+    const int WM_DPICHANGED = 0x02E0;
 
+    // 基准逻辑尺寸（1.0x = 96 DPI）
+    const int BASE_W = 250;
+    const int BASE_H = 162;
+    const int BASE_CORNER_RADIUS = 16;
+    const float BASE_FONT_PX = 13.333f; // 10pt @ 96 DPI，使用 Pixel 单位保证跨 DPI 精确一致
     const int SNAP_DISTANCE = 30;
     const int REFRESH_INTERVAL = 2000;
-    const int CORNER_RADIUS = 16;
     const int RIGHT_SNAP_OFFSET = 1;
     const double GB = 1024.0 * 1024.0 * 1024.0;
     const string AUTOSTART_TASK_NAME = "HardwareMonitorOverlay";
+    const int SETTINGS_VERSION = 2;
+
+    // ---- 缩放与多屏状态 ----
+    float currentScale = 1.0f;
+    float primaryScaleOverride = 0f;   // 0 = 自动适配
+    float secondaryScaleOverride = 0f; // 0 = 自动适配
+    int currentCornerRadius = BASE_CORNER_RADIUS;
+    int zCheckTick = 0;
+
+    static readonly float[] SCALE_PRESETS = new float[] { 0f, 1.0f, 1.15f, 1.25f, 1.35f, 1.5f, 1.75f, 2.0f };
+    static readonly string[] SCALE_LABELS = new string[]
+    {
+        "自动适配（按屏幕）",
+        "100% (250×162)",
+        "115% (288×186)",
+        "125% (313×203)",
+        "135% (338×219)",
+        "150% (375×243)",
+        "175% (438×284)",
+        "200% (500×324)",
+    };
 
     // ---- HWiNFO 数据源看门狗 ----
-    int hwFailStreak = 0;                       // 连续读不到读数的次数
-    long hwLastPollTime = 0;                    // 上次读取到的 HWiNFO poll_time
-    int hwStaleStreak = 0;                      // poll_time 停滞次数（应对免费版 12h 共享内存超时或假死）
-    static DateTime hwLastRestart = DateTime.MinValue; // 上次自动重启时间（限频）
-    bool hwHealthy = false;                     // 当前数据源是否正常
-    const int HW_FAIL_LIMIT = 3;                // 连续 3 次（约 6 秒）读不到即认为异常
-    const int HW_STALE_LIMIT = 30;              // poll_time 连续 30 次（约 60 秒）不动视为冻结/过期
-    const int HW_RESTART_COOLDOWN_MIN = 3;      // 自动重启至少间隔 3 分钟
-    static int hwRestarting = 0;                // 防重入锁（启动与看门狗不并发重拉）
-    static bool hwLaunchedByUs = false;         // 是否由本程序拉起 HWiNFO（退出时只清理自己拉起的）
-    static int hwLaunchedPid = 0;               // 本程序拉起的 HWiNFO PID
+    int hwFailStreak = 0;
+    long hwLastPollTime = 0;
+    int hwStaleStreak = 0;
+    static DateTime hwLastRestart = DateTime.MinValue;
+    bool hwHealthy = false;
+    const int HW_FAIL_LIMIT = 3;
+    const int HW_STALE_LIMIT = 30;
+    const int HW_RESTART_COOLDOWN_MIN = 3;
+    static int hwRestarting = 0;
+    static bool hwLaunchedByUs = false;
+    static int hwLaunchedPid = 0;
 
     // ---- 采样状态 ----
     int isSampling = 0;
-    int nvidiaSmiState = 0;                     // 0=未检测 1=可用 -1=不存在
-    double cachedVramTotalGb = -1;              // 注册表显存总量缓存
+    int nvidiaSmiState = 0;
+    double cachedVramTotalGb = -1;
     PerformanceCounter cpuPdh;
     PerformanceCounter diskReadPc;
     PerformanceCounter diskWritePc;
@@ -85,6 +141,8 @@ public class HardwareMonitor : Form
     MenuItem trayLockItem;
     MenuItem trayVisibleItem;
     MenuItem trayAutoStartItem;
+    List<MenuItem> ctxScaleItems = new List<MenuItem>();
+    List<MenuItem> trayScaleItems = new List<MenuItem>();
 
     // ---- PresentMon ----
     Process presentMonProc;
@@ -99,11 +157,6 @@ public class HardwareMonitor : Form
     bool locked = false;
     bool dragging = false;
     Point dragOffset;
-
-    const int COL1_X = 10;
-    const int COL2_X = 56;
-    const int COL3_X = 100;
-    const int COL4_X = 155;
 
     class SampleSnapshot
     {
@@ -126,36 +179,31 @@ public class HardwareMonitor : Form
     {
         this.FormBorderStyle = FormBorderStyle.None;
         this.StartPosition = FormStartPosition.Manual;
-        this.Size = new Size(250, 162);
-        this.Location = LoadSavedLocation();
+        this.AutoScaleMode = AutoScaleMode.None;
         this.Opacity = 0.82;
         this.TopMost = true;
         this.ShowInTaskbar = false;
         this.DoubleBuffered = true;
 
-        IntPtr hrgn = CreateRoundRectRgn(0, 0, Width, Height, CORNER_RADIUS, CORNER_RADIUS);
-        try { Region = Region.FromHrgn(hrgn); }
-        finally { if (hrgn != IntPtr.Zero) DeleteObject(hrgn); }
+        uiFont = new Font("Consolas", BASE_FONT_PX, FontStyle.Bold, GraphicsUnit.Pixel);
 
-        uiFont = new Font("Consolas", 10f, FontStyle.Bold);
-
-        lblCpuName = MakeLabel(COL1_X, 12, 46); lblCpuName.Text = "CPU";
-        lblCpuPct = MakeLabel(COL2_X, 12, 42);
-        lblCpuTemp = MakeLabel(COL3_X, 12, 50);
-        lblRamName = MakeLabel(COL1_X, 36, 44); lblRamName.Text = "RAM";
-        lblRamPct = MakeLabel(COL2_X, 36, 42);
-        lblRamGb = MakeLabel(COL4_X, 36, 92);
-        lblGpuName = MakeLabel(COL1_X, 60, 44); lblGpuName.Text = "GPU";
-        lblGpuPct = MakeLabel(COL2_X, 60, 42);
-        lblGpuTemp = MakeLabel(COL3_X, 60, 50);
-        lblGpuGb = MakeLabel(COL4_X, 60, 92);
-        lblDiskName = MakeLabel(COL1_X, 84, 44); lblDiskName.Text = "DISK";
-        lblDiskPct = MakeLabel(COL2_X, 84, 42);
-        lblDiskTemp = MakeLabel(COL3_X, 84, 50);
-        lblDiskGb = MakeLabel(COL4_X, 84, 92);
-        lblIO = MakeLabel(COL2_X - 14, 108, 196);
-        lblFpsName = MakeLabel(COL1_X, 132, 44); lblFpsName.Text = "FPS";
-        lblFpsValue = MakeLabel(COL2_X, 132, 90);
+        lblCpuName = MakeLabel("CPU");
+        lblCpuPct = MakeLabel("");
+        lblCpuTemp = MakeLabel("");
+        lblRamName = MakeLabel("RAM");
+        lblRamPct = MakeLabel("");
+        lblRamGb = MakeLabel("");
+        lblGpuName = MakeLabel("GPU");
+        lblGpuPct = MakeLabel("");
+        lblGpuTemp = MakeLabel("");
+        lblGpuGb = MakeLabel("");
+        lblDiskName = MakeLabel("DISK");
+        lblDiskPct = MakeLabel("");
+        lblDiskTemp = MakeLabel("");
+        lblDiskGb = MakeLabel("");
+        lblIO = MakeLabel("");
+        lblFpsName = MakeLabel("FPS");
+        lblFpsValue = MakeLabel("");
 
         this.Controls.Add(lblCpuName); this.Controls.Add(lblCpuPct); this.Controls.Add(lblCpuTemp);
         this.Controls.Add(lblRamName); this.Controls.Add(lblRamPct); this.Controls.Add(lblRamGb);
@@ -165,7 +213,15 @@ public class HardwareMonitor : Form
         this.Controls.Add(lblFpsName);
         this.Controls.Add(lblFpsValue);
 
+        // 先读设置并按目标屏幕确定缩放与初始位置
+        Point initPos;
+        bool hasSavedPos = LoadSettings(out initPos);
+        Screen initScreen = hasSavedPos ? Screen.FromPoint(initPos) : FindPreferredScreen();
+        ApplyScale(GetTargetScaleForScreen(initScreen));
+        this.Location = hasSavedPos ? ClampLocationToScreen(initPos, initScreen) : DefaultLocationOnScreen(initScreen);
+
         InitMenusAndTray();
+        UpdateScaleMenuChecks();
 
         BindDrag(this);
         foreach (Control c in this.Controls) BindDrag(c);
@@ -184,13 +240,20 @@ public class HardwareMonitor : Form
                     this.ContextMenu.Show(this, this.PointToClient(p));
                 }
             }
+
+            // 每 300ms 检查一次图层：若有 TopMost 伴随窗口（如副屏 SmartClock）压在浮窗上，静默置顶（不抢焦点）
+            zCheckTick++;
+            if (zCheckTick >= 2)
+            {
+                zCheckTick = 0;
+                if (this.Visible && !dragging) EnsureAboveTopMostSiblings();
+            }
         };
         rightClickTimer.Start();
 
         InitPerformanceCounters();
         StartPresentMon();
 
-        // 若 HWiNFO 尚未就绪，后台异步拉起，避免阻塞主窗体出现
         Task.Run(new Action(() =>
         {
             try { EnsureHwInfo(false); } catch { }
@@ -202,9 +265,249 @@ public class HardwareMonitor : Form
         timer.Start();
 
         this.BringToFront();
-        SetWindowPos(this.Handle, HWND_TOPMOST, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE);
+        SetWindowPos(this.Handle, HWND_TOPMOST, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
         UpdateClickThrough();
         TriggerSample();
+    }
+
+    static void EnablePerMonitorDpiAwareness()
+    {
+        try
+        {
+            // DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2 = -4
+            if (SetProcessDpiAwarenessContext(new IntPtr(-4))) return;
+        }
+        catch { }
+        try
+        {
+            // PROCESS_PER_MONITOR_DPI_AWARE = 2
+            SetProcessDpiAwareness(2);
+        }
+        catch { }
+    }
+
+    static float GetScreenDpiScale(Screen scr)
+    {
+        try
+        {
+            var pt = new POINT { X = scr.Bounds.Left + scr.Bounds.Width / 2, Y = scr.Bounds.Top + scr.Bounds.Height / 2 };
+            IntPtr hMon = MonitorFromPoint(pt, MONITOR_DEFAULTTONEAREST);
+            uint dx, dy;
+            if (hMon != IntPtr.Zero && GetDpiForMonitor(hMon, 0, out dx, out dy) == 0 && dx >= 72 && dx <= 480)
+                return dx / 96.0f;
+        }
+        catch { }
+        return 1.0f;
+    }
+
+    float GetTargetScaleForScreen(Screen scr)
+    {
+        bool isPrimary = (scr == null || scr.Primary);
+        float over = isPrimary ? primaryScaleOverride : secondaryScaleOverride;
+        if (over >= 0.8f && over <= 2.5f) return over;
+
+        float dpiScale = GetScreenDpiScale(scr ?? Screen.PrimaryScreen);
+        if (!isPrimary && dpiScale <= 1.05f && scr.Bounds.Width >= 1920)
+        {
+            // 副屏为 100% 缩放的高分屏（如 2048×1536 智能时钟副屏）时，
+            // 自动按主屏比例补偿到舒适阅读尺寸（约 1.35x = 338×219），避免字号过小
+            float primaryDpi = GetScreenDpiScale(Screen.PrimaryScreen);
+            if (primaryDpi > 1.05f)
+            {
+                float comp = (float)Math.Round(primaryDpi * 0.90f, 2);
+                if (comp < 1.25f) comp = 1.25f;
+                if (comp > 1.45f) comp = 1.45f;
+                return comp;
+            }
+            return 1.25f;
+        }
+        return dpiScale;
+    }
+
+    static int S(int basePx, float scale)
+    {
+        return (int)Math.Round(basePx * scale);
+    }
+
+    void ApplyScale(float scale)
+    {
+        if (scale < 0.8f) scale = 0.8f;
+        if (scale > 2.5f) scale = 2.5f;
+        currentScale = scale;
+
+        int w = S(BASE_W, scale);
+        int h = S(BASE_H, scale);
+        currentCornerRadius = Math.Max(8, S(BASE_CORNER_RADIUS, scale));
+
+        this.Size = new Size(w, h);
+        IntPtr hrgn = CreateRoundRectRgn(0, 0, w, h, currentCornerRadius, currentCornerRadius);
+        try
+        {
+            Region oldRegion = this.Region;
+            this.Region = Region.FromHrgn(hrgn);
+            if (oldRegion != null) oldRegion.Dispose();
+        }
+        finally { if (hrgn != IntPtr.Zero) DeleteObject(hrgn); }
+
+        Font oldFont = uiFont;
+        uiFont = new Font("Consolas", BASE_FONT_PX * scale, FontStyle.Bold, GraphicsUnit.Pixel);
+
+        int c1 = S(10, scale), c2 = S(56, scale), c3 = S(100, scale), c4 = S(155, scale);
+        int lh = S(22, scale);
+        LayoutLabel(lblCpuName, c1, S(12, scale), S(46, scale), lh);
+        LayoutLabel(lblCpuPct, c2, S(12, scale), S(42, scale), lh);
+        LayoutLabel(lblCpuTemp, c3, S(12, scale), S(52, scale), lh);
+
+        LayoutLabel(lblRamName, c1, S(36, scale), S(44, scale), lh);
+        LayoutLabel(lblRamPct, c2, S(36, scale), S(42, scale), lh);
+        LayoutLabel(lblRamGb, c4, S(36, scale), S(92, scale), lh);
+
+        LayoutLabel(lblGpuName, c1, S(60, scale), S(44, scale), lh);
+        LayoutLabel(lblGpuPct, c2, S(60, scale), S(42, scale), lh);
+        LayoutLabel(lblGpuTemp, c3, S(60, scale), S(52, scale), lh);
+        LayoutLabel(lblGpuGb, c4, S(60, scale), S(92, scale), lh);
+
+        LayoutLabel(lblDiskName, c1, S(84, scale), S(44, scale), lh);
+        LayoutLabel(lblDiskPct, c2, S(84, scale), S(42, scale), lh);
+        LayoutLabel(lblDiskTemp, c3, S(84, scale), S(52, scale), lh);
+        LayoutLabel(lblDiskGb, c4, S(84, scale), S(92, scale), lh);
+
+        LayoutLabel(lblIO, S(42, scale), S(108, scale), S(198, scale), lh);
+
+        LayoutLabel(lblFpsName, c1, S(132, scale), S(44, scale), lh);
+        LayoutLabel(lblFpsValue, c2, S(132, scale), S(100, scale), lh);
+
+        if (oldFont != null) oldFont.Dispose();
+        this.Invalidate();
+    }
+
+    void LayoutLabel(Label lbl, int x, int y, int w, int h)
+    {
+        lbl.Font = uiFont;
+        lbl.Location = new Point(x, y);
+        lbl.Size = new Size(w, h);
+    }
+
+    protected override void WndProc(ref Message m)
+    {
+        if (m.Msg == WM_DPICHANGED && !dragging)
+        {
+            base.WndProc(ref m);
+            try
+            {
+                Screen scr = Screen.FromControl(this);
+                float target = GetTargetScaleForScreen(scr);
+                if (Math.Abs(target - currentScale) > 0.02f)
+                {
+                    ApplyScale(target);
+                    SnapToEdge();
+                    UpdateScaleMenuChecks();
+                }
+            }
+            catch { }
+            return;
+        }
+        base.WndProc(ref m);
+    }
+
+    /// <summary>
+    /// 优先定位到副屏（先找 SmartClock 智能时钟所在屏幕，其次任意非主屏，单屏时回落主屏）。
+    /// </summary>
+    static Screen FindPreferredScreen()
+    {
+        Screen clockScreen = FindSmartClockScreen();
+        if (clockScreen != null) return clockScreen;
+
+        foreach (Screen scr in Screen.AllScreens)
+        {
+            if (!scr.Primary) return scr;
+        }
+        return Screen.PrimaryScreen;
+    }
+
+    static Screen FindSmartClockScreen()
+    {
+        Screen found = null;
+        try
+        {
+            EnumWindows(delegate (IntPtr hWnd, IntPtr lp)
+            {
+                if (!IsWindowVisible(hWnd)) return true;
+                var title = new StringBuilder(128);
+                GetWindowText(hWnd, title, title.Capacity);
+                string t = title.ToString();
+                bool match = t.IndexOf("SmartClock", StringComparison.OrdinalIgnoreCase) >= 0
+                          || t.IndexOf("智能时钟", StringComparison.OrdinalIgnoreCase) >= 0;
+                if (!match) return true;
+
+                RECT r;
+                if (GetWindowRect(hWnd, out r) && (r.Right - r.Left) > 200 && (r.Bottom - r.Top) > 200)
+                {
+                    found = Screen.FromRectangle(new Rectangle(r.Left, r.Top, r.Right - r.Left, r.Bottom - r.Top));
+                    return false;
+                }
+                return true;
+            }, IntPtr.Zero);
+        }
+        catch { }
+        return found;
+    }
+
+    /// <summary>
+    /// 图层守护：检查 Z-order 中排在本浮窗之上的可见 TopMost 窗口（特别是副屏 SmartClock），
+    /// 若有与本浮窗重叠的 TopMost 窗口压在上面，静默重新置顶（SWP_NOACTIVATE 不抢焦点）。
+    /// </summary>
+    void EnsureAboveTopMostSiblings()
+    {
+        try
+        {
+            if (!this.IsHandleCreated) return;
+            Rectangle myRect = this.Bounds;
+            IntPtr cur = GetWindow(this.Handle, GW_HWNDPREV);
+            int guard = 0;
+            bool needRaise = false;
+
+            while (cur != IntPtr.Zero && guard++ < 64)
+            {
+                if (IsWindowVisible(cur))
+                {
+                    int ex = GetWindowLong(cur, GWL_EXSTYLE);
+                    if ((ex & WS_EX_TOPMOST) != 0)
+                    {
+                        var clsBuf = new StringBuilder(64);
+                        GetClassName(cur, clsBuf, clsBuf.Capacity);
+                        string cls = clsBuf.ToString();
+
+                        // 忽略右键菜单、系统手写/输入面板、任务栏与系统弹出层
+                        if (cls != "#32768"
+                            && cls.IndexOf("ShellHandwritingCanvas", StringComparison.OrdinalIgnoreCase) < 0
+                            && cls.IndexOf("Shell_TrayWnd", StringComparison.OrdinalIgnoreCase) < 0
+                            && cls.IndexOf("Shell_SecondaryTrayWnd", StringComparison.OrdinalIgnoreCase) < 0
+                            && cls.IndexOf("Windows.UI.Core.CoreWindow", StringComparison.OrdinalIgnoreCase) < 0
+                            && cls.IndexOf("TaskListThumbnailWnd", StringComparison.OrdinalIgnoreCase) < 0)
+                        {
+                            RECT r;
+                            if (GetWindowRect(cur, out r))
+                            {
+                                Rectangle other = new Rectangle(r.Left, r.Top, r.Right - r.Left, r.Bottom - r.Top);
+                                if (other.Width > 50 && other.Height > 50 && other.IntersectsWith(myRect))
+                                {
+                                    needRaise = true;
+                                    break;
+                                }
+                            }
+                        }
+                    }
+                }
+                cur = GetWindow(cur, GW_HWNDPREV);
+            }
+
+            if (needRaise)
+            {
+                SetWindowPos(this.Handle, HWND_TOPMOST, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
+            }
+        }
+        catch { }
     }
 
     void InitMenusAndTray()
@@ -212,11 +515,17 @@ public class HardwareMonitor : Form
         var menu = new ContextMenu();
         ctxLockItem = new MenuItem("锁定");
         ctxLockItem.Click += (s, e) => SetLocked(!locked);
+        var ctxScaleMenu = BuildScaleSubmenu(ctxScaleItems);
+        var ctxMoveSec = new MenuItem("移到副屏");
+        ctxMoveSec.Click += (s, e) => MoveToPreferredSecondary();
         var ctxRestartHw = new MenuItem("重启 HWiNFO");
         ctxRestartHw.Click += (s, e) => TriggerManualHwRestart();
         var ctxExit = new MenuItem("退出");
         ctxExit.Click += (s, e) => this.Close();
+
         menu.MenuItems.Add(ctxLockItem);
+        menu.MenuItems.Add(ctxScaleMenu);
+        menu.MenuItems.Add(ctxMoveSec);
         menu.MenuItems.Add(ctxRestartHw);
         menu.MenuItems.Add("-");
         menu.MenuItems.Add(ctxExit);
@@ -229,24 +538,32 @@ public class HardwareMonitor : Form
             trayVisibleItem.Click += (s, e) => ToggleVisibility();
             trayLockItem = new MenuItem("锁定（鼠标穿透）");
             trayLockItem.Click += (s, e) => SetLocked(!locked);
+            var trayScaleMenu = BuildScaleSubmenu(trayScaleItems);
+            var trayMoveSec = new MenuItem("移到副屏（智能时钟上层）");
+            trayMoveSec.Click += (s, e) => MoveToPreferredSecondary();
+            var trayResetPos = new MenuItem("重置窗口位置");
+            trayResetPos.Click += (s, e) =>
+            {
+                Screen scr = FindPreferredScreen();
+                ApplyScale(GetTargetScaleForScreen(scr));
+                this.Location = DefaultLocationOnScreen(scr);
+                SaveSettings();
+                UpdateScaleMenuChecks();
+                if (!this.Visible) ToggleVisibility();
+                SetWindowPos(this.Handle, HWND_TOPMOST, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
+            };
             var trayRestartHw = new MenuItem("重启 HWiNFO 数据源");
             trayRestartHw.Click += (s, e) => TriggerManualHwRestart();
             trayAutoStartItem = new MenuItem("开机自启（免 UAC）");
             trayAutoStartItem.Checked = IsAutoStartEnabled();
             trayAutoStartItem.Click += (s, e) => ToggleAutoStart();
-            var trayResetPos = new MenuItem("重置窗口位置");
-            trayResetPos.Click += (s, e) =>
-            {
-                this.Location = DefaultLocation();
-                SaveLocation();
-                if (!this.Visible) ToggleVisibility();
-                SetWindowPos(this.Handle, HWND_TOPMOST, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE);
-            };
             var trayExit = new MenuItem("退出");
             trayExit.Click += (s, e) => this.Close();
 
             trayMenu.MenuItems.Add(trayVisibleItem);
             trayMenu.MenuItems.Add(trayLockItem);
+            trayMenu.MenuItems.Add(trayScaleMenu);
+            trayMenu.MenuItems.Add(trayMoveSec);
             trayMenu.MenuItems.Add(trayResetPos);
             trayMenu.MenuItems.Add("-");
             trayMenu.MenuItems.Add(trayRestartHw);
@@ -263,6 +580,56 @@ public class HardwareMonitor : Form
             trayIcon.DoubleClick += (s, e) => ToggleVisibility();
         }
         catch { }
+    }
+
+    MenuItem BuildScaleSubmenu(List<MenuItem> bucket)
+    {
+        var parent = new MenuItem("当前屏缩放");
+        for (int i = 0; i < SCALE_PRESETS.Length; i++)
+        {
+            float preset = SCALE_PRESETS[i];
+            var mi = new MenuItem(SCALE_LABELS[i]);
+            mi.Tag = preset;
+            mi.Click += (s, e) => OnSelectScalePreset(preset);
+            parent.MenuItems.Add(mi);
+            bucket.Add(mi);
+        }
+        return parent;
+    }
+
+    void OnSelectScalePreset(float preset)
+    {
+        Screen scr = Screen.FromControl(this);
+        if (scr.Primary) primaryScaleOverride = preset;
+        else secondaryScaleOverride = preset;
+
+        ApplyScale(GetTargetScaleForScreen(scr));
+        this.Location = ClampLocationToScreen(this.Location, scr);
+        SnapToEdge();
+        SaveSettings();
+        UpdateScaleMenuChecks();
+        SetWindowPos(this.Handle, HWND_TOPMOST, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
+    }
+
+    void UpdateScaleMenuChecks()
+    {
+        Screen scr = Screen.FromControl(this);
+        float over = scr.Primary ? primaryScaleOverride : secondaryScaleOverride;
+        foreach (var mi in ctxScaleItems)
+            mi.Checked = Math.Abs((float)mi.Tag - over) < 0.01f;
+        foreach (var mi in trayScaleItems)
+            mi.Checked = Math.Abs((float)mi.Tag - over) < 0.01f;
+    }
+
+    void MoveToPreferredSecondary()
+    {
+        Screen scr = FindPreferredScreen();
+        ApplyScale(GetTargetScaleForScreen(scr));
+        this.Location = DefaultLocationOnScreen(scr);
+        SaveSettings();
+        UpdateScaleMenuChecks();
+        if (!this.Visible) ToggleVisibility();
+        SetWindowPos(this.Handle, HWND_TOPMOST, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
     }
 
     static Icon CreateTrayIcon()
@@ -304,7 +671,7 @@ public class HardwareMonitor : Form
         else
         {
             this.Show();
-            SetWindowPos(this.Handle, HWND_TOPMOST, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE);
+            SetWindowPos(this.Handle, HWND_TOPMOST, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
             if (trayVisibleItem != null) trayVisibleItem.Text = "隐藏浮窗";
         }
     }
@@ -396,17 +763,28 @@ public class HardwareMonitor : Form
             if (dragging)
             {
                 dragging = false;
+                Screen scr = Screen.FromPoint(Cursor.Position);
+                float target = GetTargetScaleForScreen(scr);
+                if (Math.Abs(target - currentScale) > 0.02f)
+                {
+                    // 跨屏松手后按新屏幕比例重算尺寸，保持窗口中心近似不变
+                    int cx = this.Location.X + this.Width / 2;
+                    int cy = this.Location.Y + this.Height / 2;
+                    ApplyScale(target);
+                    this.Location = ClampLocationToScreen(new Point(cx - this.Width / 2, cy - this.Height / 2), scr);
+                    UpdateScaleMenuChecks();
+                }
                 SnapToEdge();
-                SaveLocation();
+                SaveSettings();
+                SetWindowPos(this.Handle, HWND_TOPMOST, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
             }
         };
     }
 
-    Label MakeLabel(int x, int y, int w)
+    Label MakeLabel(string text)
     {
         var lbl = new Label();
-        lbl.Location = new Point(x, y);
-        lbl.Size = new Size(w, 22);
+        lbl.Text = text;
         lbl.Font = uiFont;
         lbl.ForeColor = Color.FromArgb(0, 200, 80);
         lbl.BackColor = Color.Transparent;
@@ -418,20 +796,40 @@ public class HardwareMonitor : Form
         return Path.Combine(Path.GetDirectoryName(Application.ExecutablePath), "monitor_settings.ini");
     }
 
-    Point DefaultLocation()
+    Point DefaultLocationOnScreen(Screen scr)
     {
-        return new Point(Screen.PrimaryScreen.WorkingArea.Right - 260 + RIGHT_SNAP_OFFSET, 100);
+        var area = (scr ?? Screen.PrimaryScreen).WorkingArea;
+        int marginX = S(14, currentScale);
+        // 副屏上通常有智能时钟顶栏（约 84px），避开顶部按钮条
+        int topY = (scr != null && !scr.Primary) ? area.Top + 92 : area.Top + S(100, currentScale);
+        int x = area.Right - this.Width - marginX;
+        if (x < area.Left) x = area.Left;
+        return new Point(x, topY);
     }
 
-    Point LoadSavedLocation()
+    Point ClampLocationToScreen(Point p, Screen scr)
     {
-        Point def = DefaultLocation();
+        var area = (scr ?? Screen.PrimaryScreen).WorkingArea;
+        int x = p.X, y = p.Y;
+        if (x < area.Left) x = area.Left;
+        if (y < area.Top) y = area.Top;
+        if (x + this.Width > area.Right) x = Math.Max(area.Left, area.Right - this.Width);
+        if (y + this.Height > area.Bottom) y = Math.Max(area.Top, area.Bottom - this.Height);
+        return new Point(x, y);
+    }
+
+    bool LoadSettings(out Point savedPos)
+    {
+        savedPos = Point.Empty;
         try
         {
             string path = SettingsFilePath();
-            if (!File.Exists(path)) return def;
-            int x = def.X, y = def.Y;
+            if (!File.Exists(path)) return false;
+
+            int ver = 0;
+            int x = 0, y = 0;
             bool gotX = false, gotY = false;
+
             foreach (string raw in File.ReadAllLines(path))
             {
                 int idx = raw.IndexOf('=');
@@ -439,26 +837,41 @@ public class HardwareMonitor : Form
                 string k = raw.Substring(0, idx).Trim();
                 string v = raw.Substring(idx + 1).Trim();
                 int iv;
-                if (k.Equals("X", StringComparison.OrdinalIgnoreCase) && int.TryParse(v, out iv)) { x = iv; gotX = true; }
+                float fv;
+                if (k.Equals("FormatVersion", StringComparison.OrdinalIgnoreCase) && int.TryParse(v, out iv)) ver = iv;
+                else if (k.Equals("X", StringComparison.OrdinalIgnoreCase) && int.TryParse(v, out iv)) { x = iv; gotX = true; }
                 else if (k.Equals("Y", StringComparison.OrdinalIgnoreCase) && int.TryParse(v, out iv)) { y = iv; gotY = true; }
+                else if (k.Equals("PrimaryScale", StringComparison.OrdinalIgnoreCase) && float.TryParse(v, NumberStyles.Float, CultureInfo.InvariantCulture, out fv)) primaryScaleOverride = fv;
+                else if (k.Equals("SecondaryScale", StringComparison.OrdinalIgnoreCase) && float.TryParse(v, NumberStyles.Float, CultureInfo.InvariantCulture, out fv)) secondaryScaleOverride = fv;
             }
-            if (!gotX || !gotY) return def;
-            Rectangle rect = new Rectangle(x, y, this.Width, this.Height);
+
+            // 旧版非 Per-Monitor DPI 坐标（无 FormatVersion=2）丢弃，让新版自动落到副屏默认位置
+            if (ver < SETTINGS_VERSION || !gotX || !gotY) return false;
+
             foreach (Screen scr in Screen.AllScreens)
             {
-                if (scr.WorkingArea.IntersectsWith(rect)) return new Point(x, y);
+                if (scr.Bounds.Contains(x + 20, y + 20))
+                {
+                    savedPos = new Point(x, y);
+                    return true;
+                }
             }
         }
         catch { }
-        return def;
+        return false;
     }
 
-    void SaveLocation()
+    void SaveSettings()
     {
         try
         {
-            string content = "X=" + this.Location.X + Environment.NewLine + "Y=" + this.Location.Y + Environment.NewLine;
-            File.WriteAllText(SettingsFilePath(), content, Encoding.ASCII);
+            var sb = new StringBuilder();
+            sb.AppendLine("FormatVersion=" + SETTINGS_VERSION);
+            sb.AppendLine("X=" + this.Location.X);
+            sb.AppendLine("Y=" + this.Location.Y);
+            sb.AppendLine("PrimaryScale=" + primaryScaleOverride.ToString("0.##", CultureInfo.InvariantCulture));
+            sb.AppendLine("SecondaryScale=" + secondaryScaleOverride.ToString("0.##", CultureInfo.InvariantCulture));
+            File.WriteAllText(SettingsFilePath(), sb.ToString(), Encoding.ASCII);
         }
         catch { }
     }
@@ -483,7 +896,6 @@ public class HardwareMonitor : Form
         }
         catch { }
 
-        // 只清理本程序自己拉起的 HWiNFO（用户自己开着的不动）
         CleanupSelfLaunchedHwInfo();
         base.OnFormClosing(e);
     }
@@ -518,16 +930,16 @@ public class HardwareMonitor : Form
 
     void SnapToEdge()
     {
-        // 多显示器友好：吸附到窗口当前所在的屏幕，而不是强制拉回主屏
         var area = Screen.FromControl(this).WorkingArea;
+        int snap = S(SNAP_DISTANCE, currentScale);
         int x = this.Location.X;
         int y = this.Location.Y;
 
-        if (x < area.Left + SNAP_DISTANCE) x = area.Left;
-        else if (x + this.Width > area.Right - SNAP_DISTANCE) x = area.Right - this.Width + RIGHT_SNAP_OFFSET;
+        if (x < area.Left + snap) x = area.Left;
+        else if (x + this.Width > area.Right - snap) x = area.Right - this.Width + RIGHT_SNAP_OFFSET;
 
-        if (y < area.Top + SNAP_DISTANCE) y = area.Top;
-        else if (y + this.Height > area.Bottom - SNAP_DISTANCE) y = area.Bottom - this.Height;
+        if (y < area.Top + snap) y = area.Top;
+        else if (y + this.Height > area.Bottom - snap) y = area.Bottom - this.Height;
 
         this.Location = new Point(x, y);
     }
@@ -595,7 +1007,6 @@ public class HardwareMonitor : Form
         HwInfoData hw = HwInfoData.Read();
         var rd = hw.Readings();
 
-        // ---- 看门狗：数据源消失或 poll_time 长时间停滞时自愈（限频 + 防并发）----
         bool needRestart = false;
         string restartReason = null;
         if (rd.Count == 0)
@@ -735,10 +1146,8 @@ public class HardwareMonitor : Form
         return !double.IsNaN(v) && !double.IsInfinity(v);
     }
 
-    /// <summary>显存已用 / 总量（GB）：独显休眠直接返回 "--"（绝不调用 nvidia-smi 唤醒独显）。</summary>
     string GetGpuMemGb(List<HwReading> rd)
     {
-        // 有独显组但当前独显休眠：直接显示 "--"，避免每 2 秒调用 nvidia-smi 唤醒独显耗电
         if (HwMatch.HasDgpuGroup(rd) && !HwMatch.HasAwakeDgpu(rd))
             return "--";
 
@@ -762,7 +1171,6 @@ public class HardwareMonitor : Form
                     }
                     else
                     {
-                        // 多卡时取第一行
                         int nl = output.IndexOf('\n');
                         if (nl > 0) output = output.Substring(0, nl).Trim();
                         var parts = output.Split(',');
@@ -784,12 +1192,11 @@ public class HardwareMonitor : Form
             }
             catch (System.ComponentModel.Win32Exception)
             {
-                nvidiaSmiState = -1; // 系统无 nvidia-smi，后续不再重复尝试
+                nvidiaSmiState = -1;
             }
             catch { }
         }
 
-        // 非 NVIDIA（或 nvidia-smi 不可用）：总量取注册表（缓存），已用取 HWiNFO 的 MB 或占用率折算
         try
         {
             if (cachedVramTotalGb < 0) cachedVramTotalGb = VramTotalGb();
@@ -968,7 +1375,6 @@ public class HardwareMonitor : Form
             float fps = 0;
             lock (fpsLock)
             {
-                // 清理已过期（> 3 秒无帧提交）的 PID，避免游戏关闭后帧率永远卡在最后数值
                 List<int> expired = null;
                 foreach (var kv in fpsTickByPid)
                 {
@@ -1011,10 +1417,11 @@ public class HardwareMonitor : Form
         using (var brush = new LinearGradientBrush(this.ClientRectangle,
             Color.FromArgb(35, 35, 50), Color.FromArgb(15, 15, 25), 90f))
             g.FillRectangle(brush, this.ClientRectangle);
-        using (var pen = new Pen(Color.FromArgb(0, 200, 80), 1.5f))
+        float penW = Math.Max(1.2f, 1.5f * currentScale);
+        using (var pen = new Pen(Color.FromArgb(0, 200, 80), penW))
         using (var path = new GraphicsPath())
         {
-            int d = CORNER_RADIUS;
+            int d = currentCornerRadius;
             path.AddArc(0, 0, d, d, 180, 90);
             path.AddArc(this.Width - d - 1, 0, d, d, 270, 90);
             path.AddArc(this.Width - d - 1, this.Height - d - 1, d, d, 0, 90);
@@ -1027,6 +1434,8 @@ public class HardwareMonitor : Form
     [STAThread]
     public static void Main()
     {
+        EnablePerMonitorDpiAwareness();
+
         bool createdNew;
         using (var mutex = new Mutex(true, "Global\\HardwareMonitoringAssistant_SingleInstance", out createdNew))
         {
@@ -1095,7 +1504,6 @@ public class HardwareMonitor : Form
                 }
                 else
                 {
-                    // 移除重复键，避免旧的 SensorsSM=0 覆盖
                     lines.RemoveAt(i);
                     i--;
                     changed = true;
@@ -1293,11 +1701,6 @@ public class HardwareMonitor : Form
         return false;
     }
 
-    /// <summary>
-    /// 确保 HWiNFO 正在发布共享内存数据：
-    ///   - forceRestart = false：如果共享内存已经可用且有读数，直接复用，不强杀用户自己开的 HWiNFO；
-    ///   - forceRestart = true（或共享内存不可用）：补 INI → 清多余实例 → 拉起并记录 PID → 等待映射就绪。
-    /// </summary>
     static bool EnsureHwInfo(bool forceRestart)
     {
         if (Interlocked.CompareExchange(ref hwRestarting, 1, 0) != 0) return false;
